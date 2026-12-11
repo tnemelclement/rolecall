@@ -59,7 +59,7 @@ export function section(markdown: string, title: RegExp): string {
 
 const minutes = (ms: number) => `${(ms / 60_000).toFixed(1)} min`
 
-/** Set on a run made by `ai-testers resume`. */
+/** Set on a run made by `rolecall resume`. */
 export type ResumedFrom = {
   run: string
   checkpoint: string

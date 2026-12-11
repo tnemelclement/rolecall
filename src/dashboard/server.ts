@@ -7,7 +7,7 @@ import type { DashEvent, Live } from '../orchestrator/live.ts'
 
 /**
  * The dashboard: one static page (index.html) and its JSON / SSE routes. Served by the
- * orchestrator during a run (live) and by `pnpm ai-testers dashboard` for the history. Every
+ * orchestrator during a run (live) and by `pnpm rolecall dashboard` for the history. Every
  * route needs the admin token, as `?token=` (the page and EventSource) or a Bearer header.
  *
  *   GET  /?token=                         the page
@@ -27,7 +27,7 @@ export type DashboardContext = {
   token: string
   /** The runs/ folder (history). */
   runsDir: string
-  /** Starts `ai-testers resume` in the background (history only); returns its log file. */
+  /** Starts `rolecall resume` in the background (history only); returns its log file. */
   resume?(run: string, from: string, only: boolean): string
   live?: {
     runId: string

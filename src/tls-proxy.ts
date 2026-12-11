@@ -27,7 +27,7 @@ export function upstreamFor(
 
 /** A run CA and one certificate for `hosts`, with openssl; the CA key never outlives this call. */
 export function makeCertificates(hosts: string[]): { ca: string; cert: string; key: string } {
-  const dir = mkdtempSync(join(tmpdir(), 'ait-tls-'))
+  const dir = mkdtempSync(join(tmpdir(), 'rolecall-tls-'))
   const file = (name: string) => join(dir, name)
   const openssl = (...args: string[]) => execFileSync('openssl', args, { stdio: 'pipe' })
   const ec = [
@@ -52,7 +52,7 @@ export function makeCertificates(hosts: string[]): { ca: string; cert: string; k
       '-days',
       '2',
       '-subj',
-      '/CN=ai-testers run CA',
+      '/CN=Rolecall run CA',
       '-addext',
       'basicConstraints=critical,CA:TRUE',
       '-addext',
@@ -66,7 +66,7 @@ export function makeCertificates(hosts: string[]): { ca: string; cert: string; k
       '-out',
       file('req.csr'),
       '-subj',
-      '/CN=ai-testers',
+      '/CN=Rolecall',
     )
     writeFileSync(
       file('ext.cnf'),

@@ -58,7 +58,7 @@ const startedAt = new Date()
 const passed = new Map<string, PhaseResult[]>()
 
 /**
- * Written by the CLI for `ai-testers resume`, from the chosen checkpoint: the events already
+ * Written by the CLI for `rolecall resume`, from the chosen checkpoint: the events already
  * emitted, the phases already passed and the mail already received.
  */
 type ResumeFile = {
@@ -78,7 +78,7 @@ const results = new Map<string, TesterResult>()
 /** Latest spend reported by each tester (results override it once they arrive). */
 const spent = new Map<string, number>()
 const mailpitUrl = process.env.MAILPIT_URL ?? 'http://mailpit:8025'
-const mailpitAuth = process.env.AIT_MAILPIT_AUTH ?? ''
+const mailpitAuth = process.env.ROLECALL_MAILPIT_AUTH ?? ''
 const mailpitSmtpPort = Number(process.env.MAILPIT_SMTP_PORT ?? 1025)
 const mailboxOf = (t: ResolvedScenario['testers'][number]) =>
   new Mailbox(mailpitUrl, testerEmail(t), mailpitAuth, mailpitSmtpPort)
@@ -96,7 +96,7 @@ const resumedFrom = resume && {
   priorCostUsd: resume.priorCostUsd,
 }
 live.push('run', {
-  runId: process.env.AIT_RUN_ID ?? basename(runDir),
+  runId: process.env.ROLECALL_RUN_ID ?? basename(runDir),
   startedAt: startedAt.getTime(),
   ...(resumedFrom ? { resumedFrom } : {}),
   scenario: {
@@ -174,8 +174,10 @@ const restored: Promise<void> = (async () => {
   )
 })()
 
-const tokens = Object.entries(JSON.parse(process.env.AIT_TOKENS || '{}') as Record<string, string>)
-const adminToken = process.env.AIT_ADMIN_TOKEN ?? ''
+const tokens = Object.entries(
+  JSON.parse(process.env.ROLECALL_TOKENS || '{}') as Record<string, string>,
+)
+const adminToken = process.env.ROLECALL_ADMIN_TOKEN ?? ''
 const same = (a: string, b: string) =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
@@ -351,7 +353,7 @@ const server = createServer(async (req, res) => {
         token: adminToken,
         runsDir: process.env.RUNS_DIR ?? '/runs',
         live: {
-          runId: process.env.AIT_RUN_ID ?? basename(runDir),
+          runId: process.env.ROLECALL_RUN_ID ?? basename(runDir),
           live,
           readMail: (tester, id) => {
             const t = scenario.testers.find((x) => x.id === tester)

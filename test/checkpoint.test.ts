@@ -55,9 +55,9 @@ const passed = {
   marc: [{ id: 'process', state: 'done' }],
 }
 
-/** A finished run with two checkpoints, as `ai-testers run` leaves it. */
+/** A finished run with two checkpoints, as `rolecall run` leaves it. */
 async function fakeRun() {
-  const runsDir = mkdtempSync(join(tmpdir(), 'ait-runs-'))
+  const runsDir = mkdtempSync(join(tmpdir(), 'rolecall-runs-'))
   const runDir = join(runsDir, '2026-12-11T10-00-00')
   const persona = join(runsDir, 'persona')
   mkdirSync(join(persona, 'memory'), { recursive: true })
@@ -305,7 +305,7 @@ testers: [{ id: a, persona: p, startUrl: ${base}/, phases: [{ id: x, mission: m 
 })
 
 test('a resumed orchestrator replays events, passed phases and mail, then checkpoints', async (t) => {
-  const runDir = mkdtempSync(join(tmpdir(), 'ait-'))
+  const runDir = mkdtempSync(join(tmpdir(), 'rolecall-'))
   writeFileSync(
     join(runDir, 'scenario.json'),
     JSON.stringify({ ...withoutSecrets(scenario), file: 'x', dir: 'x' }),
@@ -349,8 +349,8 @@ test('a resumed orchestrator replays events, passed phases and mail, then checkp
       RUN_DIR: runDir,
       PORT: String(port),
       RELAY_PORT: '0',
-      AIT_TOKENS: JSON.stringify({ claire: 'token-c', marc: 'token-m' }),
-      AIT_ADMIN_TOKEN: 'token-admin',
+      ROLECALL_TOKENS: JSON.stringify({ claire: 'token-c', marc: 'token-m' }),
+      ROLECALL_ADMIN_TOKEN: 'token-admin',
       MAILPIT_URL: 'http://localhost:1',
       MAILPIT_SMTP_PORT: String((smtp.server.address() as AddressInfo).port),
       ANTHROPIC_API_KEY: 'k',

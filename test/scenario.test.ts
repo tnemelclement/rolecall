@@ -94,14 +94,20 @@ test('the demo compose isolates testers and keeps credentials out of them', () =
   assert.deepEqual(claire?.cap_drop, ['ALL'])
   assert.deepEqual(compose.services.mailpit?.ports, ['127.0.0.1::8025'])
   assert.deepEqual(compose.services.shop?.ports, ['127.0.0.1::3000'])
-  assert.match(String(claire?.environment?.TESTER_SECRETS), /^\$\{AIT_SECRETS_CLAIRE/)
+  assert.match(String(claire?.environment?.TESTER_SECRETS), /^\$\{ROLECALL_SECRETS_CLAIRE/)
   // Bus token: the tester's own, from the environment; the same value stands in for the key.
-  assert.equal(claire?.environment?.TESTER_TOKEN, `\${AIT_TOKEN_CLAIRE}`)
-  assert.equal(claire?.environment?.ANTHROPIC_API_KEY, `\${AIT_TOKEN_CLAIRE}`)
+  assert.equal(claire?.environment?.TESTER_TOKEN, `\${ROLECALL_TOKEN_CLAIRE}`)
+  assert.equal(claire?.environment?.ANTHROPIC_API_KEY, `\${ROLECALL_TOKEN_CLAIRE}`)
   // Mailpit is locked; only the orchestrator gets its password and the tokens.
-  assert.equal(compose.services.mailpit?.environment?.MP_UI_AUTH, `\${AIT_MAILPIT_AUTH}`)
-  assert.equal(compose.services.orchestrator?.environment?.AIT_MAILPIT_AUTH, `\${AIT_MAILPIT_AUTH}`)
-  assert.doesNotMatch(JSON.stringify(claire), /AIT_MAILPIT_AUTH|AIT_TOKENS|AIT_ADMIN/)
+  assert.equal(compose.services.mailpit?.environment?.MP_UI_AUTH, `\${ROLECALL_MAILPIT_AUTH}`)
+  assert.equal(
+    compose.services.orchestrator?.environment?.ROLECALL_MAILPIT_AUTH,
+    `\${ROLECALL_MAILPIT_AUTH}`,
+  )
+  assert.doesNotMatch(
+    JSON.stringify(claire),
+    /ROLECALL_MAILPIT_AUTH|ROLECALL_TOKENS|ROLECALL_ADMIN/,
+  )
   assert.deepEqual(compose.services.orchestrator?.ports, ['127.0.0.1::4000'])
 })
 
@@ -110,6 +116,6 @@ test('with a subscription token, testers get their bus token as a placeholder to
   const compose = buildCompose(s, '/tmp/run', 'p', { credential: 'oauthToken' }) as Compose
   const env = compose.services['tester-marc']?.environment ?? {}
   assert.equal(env.ANTHROPIC_API_KEY, undefined)
-  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, `\${AIT_TOKEN_MARC}`)
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, `\${ROLECALL_TOKEN_MARC}`)
   assert.equal(compose.services.orchestrator?.environment?.CLAUDE_CODE_OAUTH_TOKEN, null)
 })

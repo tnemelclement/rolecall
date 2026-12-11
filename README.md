@@ -1,16 +1,91 @@
-# ai-testers
+# Rolecall
 
-AI testers for web apps. Each tester is a Docker container with a Claude agent, a real
-Chromium browser and a mailbox. It plays a persona (who they are, how they browse) and follows
-a mission. Several testers run side by side and coordinate: a customer places an order, the
-merchant sees it and processes it in the back-office, the customer gets the shipping email.
+**Roll call for your web app's users: AI testers that each play a role (customer, merchant,
+admin) and run a multi-user scenario together, in a real browser, with a real mailbox.**
 
-At the end of a run you get, for each tester, a report written in the persona's voice (steps,
-bugs, UX frictions, quotes), screenshots, a Playwright trace, and a summary of the whole run.
+![The Rolecall dashboard during a run: one live browser per tester, their phase, spend and state](docs/dashboard/1-mosaic.jpg)
 
-> Status: prototype. It works end to end on the demo shop. Expect rough edges.
+Each tester is a Docker container with a Claude agent, a Chromium browser and an email
+address. It plays a persona (who they are, how they browse) and follows a mission. Testers
+coordinate through events: a customer places an order, the merchant sees it and ships it in
+the back-office, the customer follows the shipping email. At the end you get, per tester, a
+report in the persona's voice (steps, bugs, UX frictions, quotes), screenshots, a Playwright
+trace, and a summary of the run.
 
-## How it works
+> Status: early. It works end to end on the demo shop and on real apps; expect rough edges.
+
+## Quick start
+
+Requirements: Docker, Node 24, pnpm 10, an [Anthropic API key](https://console.anthropic.com).
+
+```sh
+git clone https://github.com/tnemelclement/rolecall.git && cd rolecall
+pnpm install
+ANTHROPIC_API_KEY=sk-ant-... pnpm test:demo
+```
+
+The first run builds the tester image (Chromium included, about 2 minutes). The demo costs
+about $0.30 and takes about a minute: two testers (Claire, a customer; Marc, the merchant)
+on a small shop with planted bugs. The CLI prints the [dashboard](#watching-a-run) URL and
+the Mailpit URL with its per-run password, streams the orchestrator's log, then prints the
+summary. The run fails on purpose: Claire finds the broken tracking link.
+
+Put the key in `.env` (`cp .env.example .env`) to keep it out of your shell history. Use a
+dedicated key with a spend limit: every run costs real dollars.
+
+**Authentication.** Rolecall uses an Anthropic API key (`ANTHROPIC_API_KEY`), billed per
+token. This is the default and supported mode. A token from your own Claude subscription
+(`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) also works, **for your personal
+experiments only**: when it is set, it is used instead of the key. Never use a subscription
+token for a team, a client, CI or anything you distribute.
+
+Results land in `runs/<date>/`:
+
+```
+runs/2026-12-11T15-30-00/
+  summary.md                 the whole run: result, testers, expected results, events, bugs, UX frictions
+  run.json                   the same, machine-readable
+  live.jsonl                 the dashboard's events, for the replay
+  claire/
+    report.md                steps, bugs, UX frictions, persona quotes, observation log
+    screenshots/             screenshots the tester took
+    playwright/              Playwright output, including the trace (open with npx playwright show-trace)
+    transcript.jsonl         every agent message, timestamped
+    timeline/                session.json + transcript.json: actions, thoughts and screenshots on one timeline
+    tester.json              what the tester container received (no credential values)
+    frames/                  one browser frame every 2 s or so, for the replay
+  marc/ ...
+```
+
+Run your own scenario with `pnpm rolecall run path/to/scenario.yaml` (see
+[Writing a scenario](#writing-a-scenario)). `--keep` leaves the containers running after the
+run (the CLI prints the `docker compose down` command to stop them); the orchestrator
+container then still holds your API key. Ctrl-C stops and removes the containers.
+`--wait-for-start` (or `run.startPaused: true`) starts everything, opens the dashboard and
+waits for your click on **Start**: see [Starting on a click](#starting-on-a-click). The CLI
+exits with code 1 when a tester failed, a tester did not finish, or a phase missed one of its
+expected results.
+
+## Features
+
+- **Multi-role scenarios** in YAML: testers wait for each other's events (`order.placed`),
+  correlated by key, so two customers each get their own order.
+- **Personas** with memory: who they are, how they browse, files they can upload, notes kept
+  between runs.
+- **A real mailbox per tester** (Mailpit): sign-up links, one-time codes, shipping emails.
+- **Expected results** per phase, judged by the tester with evidence: the run passes or fails.
+- **A live dashboard**: every browser, every tester's feed, the run timeline, bugs, mail and
+  spend; history and replay of past runs.
+- **Checkpoints and resume**: fix the bug, replay only the phase that failed.
+- **Real apps**: https via a per-run CA, external staging sites, Stripe test mode, setup and
+  teardown hooks, database snapshots.
+- **Guardrails**: the API key never enters a tester container, testers have no internet
+  access, budgets per tester and per run. See [the threat model](#guardrails-and-threat-model).
+
+See [Limits](#limits) before relying on it: AI testers are not deterministic and do not
+replace end-to-end tests.
+
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -80,50 +155,6 @@ Both run the same agent loop. The SDK wins here because the runner needs to:
   writes only in `memory/`), turn and duration caps, `maxBudgetUsd`;
 - read the exact cost and turn count from the result messages for the reports.
 
-## Quick start
-
-Requirements: Docker, Node 24, pnpm 10, an Anthropic API key.
-
-```sh
-cp .env.example .env        # then set ANTHROPIC_API_KEY
-pnpm install
-pnpm test:demo              # or: make demo
-```
-
-**Authentication.** ai-testers uses an Anthropic API key (`ANTHROPIC_API_KEY`), billed per
-token: this is the supported mode. For personal experiments only, you can instead put a
-token from your own Claude subscription in `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`);
-when it is set, it is used instead of the key. Do not use a subscription token for a team, a
-client, CI or anything you distribute: use an API key.
-
-The first run builds the tester image (Chromium included, about 2 minutes). The CLI prints the
-Mailpit URL and its per-run password so you can read the emails while the testers work, the
-[dashboard](#watching-a-run) URL, streams the orchestrator's log, then prints the summary. Results land in `runs/<date>/`:
-
-```
-runs/2026-12-11T15-30-00/
-  summary.md                 the whole run: result, testers, expected results, events, bugs, UX frictions
-  run.json                   the same, machine-readable
-  live.jsonl                 the dashboard's events, for the replay
-  claire/
-    report.md                steps, bugs, UX frictions, persona quotes, observation log
-    screenshots/             screenshots the tester took
-    playwright/              Playwright output, including the trace (open with npx playwright show-trace)
-    transcript.jsonl         every agent message, timestamped
-    timeline/                session.json + transcript.json: actions, thoughts and screenshots on one timeline
-    tester.json              what the tester container received (no credential values)
-    frames/                  one browser frame every 2 s or so, for the replay
-  marc/ ...
-```
-
-Run your own scenario with `pnpm ai-testers run path/to/scenario.yaml`. `--keep` leaves the
-containers running after the run (the CLI prints the `docker compose down` command to stop
-them); the orchestrator container then still holds your API key. Ctrl-C stops and removes the
-containers. `--wait-for-start` (or `run.startPaused: true`) starts everything, opens the
-dashboard and waits for your click on **Start**: see [Starting on a click](#starting-on-a-click).
-The CLI exits with code 1 when a tester failed, a tester did not finish, or a phase
-missed one of its expected results.
-
 ## Watching a run
 
 Every run serves a dashboard, a control room for the run. The CLI prints its URL when the
@@ -158,8 +189,8 @@ it: its timeline, feeds, bugs and saved browser frames, with a scrubber and a pl
 Mail bodies are not kept, only their subjects. To browse the history without starting a run:
 
 ```sh
-pnpm ai-testers dashboard             # prints http://127.0.0.1:<port>/?token=…
-pnpm ai-testers dashboard --port 4747
+pnpm rolecall dashboard             # prints http://127.0.0.1:<port>/?token=…
+pnpm rolecall dashboard --port 4747
 ```
 
 **Options.** `--dashboard-port <n>` serves the run's dashboard on a fixed port (default: a
@@ -202,7 +233,7 @@ agents move. Their `maxMinutes` and the run's deadline count from the click. Wit
 
 ```yaml
 run:
-  startPaused: true # or: pnpm ai-testers run scenario.yaml --wait-for-start
+  startPaused: true # or: pnpm rolecall run scenario.yaml --wait-for-start
   startTimeoutMinutes: 30 # then the run ends, nothing spent
   setupTimeoutMinutes: 5 # per phase setup or teardown (default 5)
 ```
@@ -214,16 +245,16 @@ fixed. At the end of every **passed** phase, the CLI saves a checkpoint; `resume
 run right before a phase, from the checkpoint saved before it.
 
 ```bash
-pnpm ai-testers resume <run> --from-last-failure        # the first phase that failed, and on
-pnpm ai-testers resume <run> --from claire/follow-up    # any phase that has a checkpoint before it
-pnpm ai-testers resume <run> --from-last-failure --only # replay that phase alone, then stop
+pnpm rolecall resume <run> --from-last-failure        # the first phase that failed, and on
+pnpm rolecall resume <run> --from claire/follow-up    # any phase that has a checkpoint before it
+pnpm rolecall resume <run> --from-last-failure --only # replay that phase alone, then stop
 ```
 
 `<run>` is a folder name of `runs/` (`2026-12-11T18-25-21`). The resume uses the scenario file
 of the original run, or `--scenario <file>` (a copy with the fix, another compose file...). It is
 a new run, in its own folder, that says where it comes from: in `summary.md`, `run.json`, the
 dashboard's banner and the history. Its cost is its own; the summary also gives what the
-original run had spent up to the checkpoint. In the dashboard's history (`pnpm ai-testers
+original run had spent up to the checkpoint. In the dashboard's history (`pnpm rolecall
 dashboard`), a finished run shows its checkpoints (💾) in the timeline and two buttons on each
 phase that has one before it: **Reprendre d'ici** (resume there) and **Rejouer seule** (that
 phase only). They start the resume in the background and open its dashboard.
@@ -246,7 +277,7 @@ play does not start its agent at all. With `--only`, every phase but the chosen 
 ### Saving the app's state: `target.snapshot` and `target.restore`
 
 Two lists of steps, like `setup` (a command or a URL, run by the CLI on your machine), with
-`$AIT_CHECKPOINT_DIR` set to the checkpoint's `app/` folder. A command writes its dump there and
+`$ROLECALL_CHECKPOINT_DIR` set to the checkpoint's `app/` folder. A command writes its dump there and
 reads it back; a URL step's response body is saved there, and the restore URL step of the same
 rank sends it back as its body (when it has none of its own). Without them the CLI warns: the
 resume restores the browsers, events and mail, but the app starts from `run.setup` only.
@@ -256,9 +287,9 @@ Postgres (a `db` service in the app's compose file), ready to copy:
 ```yaml
 target:
   snapshot:
-    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T db pg_dump -U app -d app -Fc > "$AIT_CHECKPOINT_DIR/db.dump"
+    - command: docker compose -f "$ROLECALL_COMPOSE_FILE" exec -T db pg_dump -U app -d app -Fc > "$ROLECALL_CHECKPOINT_DIR/db.dump"
   restore:
-    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T db pg_restore -U app -d app --clean --if-exists --no-owner < "$AIT_CHECKPOINT_DIR/db.dump"
+    - command: docker compose -f "$ROLECALL_COMPOSE_FILE" exec -T db pg_restore -U app -d app --clean --if-exists --no-owner < "$ROLECALL_CHECKPOINT_DIR/db.dump"
 ```
 
 `CREATE DATABASE … TEMPLATE` is faster for a large database, but the copy lives inside the
@@ -273,16 +304,16 @@ restore:
 ```
 
 (one template per checkpoint if you want to resume from several: name it after
-`$(basename "$(dirname "$AIT_CHECKPOINT_DIR")")`.)
+`$(basename "$(dirname "$ROLECALL_CHECKPOINT_DIR")")`.)
 
 SQLite (an `app` service with its database in `/data/app.db`; the image needs `sqlite3`):
 
 ```yaml
 target:
   snapshot:
-    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T app sqlite3 /data/app.db ".backup /tmp/ckpt.db" && docker compose -f "$AIT_COMPOSE_FILE" cp app:/tmp/ckpt.db "$AIT_CHECKPOINT_DIR/app.db"
+    - command: docker compose -f "$ROLECALL_COMPOSE_FILE" exec -T app sqlite3 /data/app.db ".backup /tmp/ckpt.db" && docker compose -f "$ROLECALL_COMPOSE_FILE" cp app:/tmp/ckpt.db "$ROLECALL_CHECKPOINT_DIR/app.db"
   restore:
-    - command: docker compose -f "$AIT_COMPOSE_FILE" cp "$AIT_CHECKPOINT_DIR/app.db" app:/data/app.db && docker compose -f "$AIT_COMPOSE_FILE" restart app
+    - command: docker compose -f "$ROLECALL_COMPOSE_FILE" cp "$ROLECALL_CHECKPOINT_DIR/app.db" app:/data/app.db && docker compose -f "$ROLECALL_COMPOSE_FILE" restart app
 ```
 
 An app with its state in memory can expose test-only routes, as the demo shop does:
@@ -314,7 +345,7 @@ the order's email address, so the email already sent works too.
 
 ```bash
 pnpm test:demo                                               # fails at claire/follow-up
-DEMO_FIX_TRACKING_LINK=1 pnpm ai-testers resume <run> --from-last-failure
+DEMO_FIX_TRACKING_LINK=1 pnpm rolecall resume <run> --from-last-failure
 ```
 
 See [the measured resume](#measured-resume) for what it costs.
@@ -435,8 +466,8 @@ should get _its_ event, not the latest one. Events carry a `key`, the id of what
 | `url: <url>` (`method` default POST, `headers`, `body`, `timeoutSeconds` default 60) | HTTP 2xx      |
 
 - Commands run with `sh -c` in the scenario's folder, with your environment minus the API
-  credential and the run's tokens, plus `AIT_RUN_DIR` and `AIT_COMPOSE_FILE` (so a command can
-  run `docker compose -f "$AIT_COMPOSE_FILE" exec -T db psql …`).
+  credential and the run's tokens, plus `ROLECALL_RUN_DIR` and `ROLECALL_COMPOSE_FILE` (so a command can
+  run `docker compose -f "$ROLECALL_COMPOSE_FILE" exec -T db psql …`).
 - A `url` on a compose service (`http://shop:3000/...`) is sent to the port the service
   publishes on 127.0.0.1, so that service must list the port in `ports:`. Connection errors are
   retried until the timeout (the app may still be starting).
@@ -646,10 +677,10 @@ a 15-minute session.
 
 The same demo, 2026-12-11, Claude Sonnet 5.5, subscription token (SDK estimates):
 
-| Run                                                                         | Phases played                                      | Cost      | Duration | Result     |
-| --------------------------------------------------------------------------- | -------------------------------------------------- | --------- | -------- | ---------- |
-| `pnpm test:demo`                                                            | claire/order, marc/process-order, claire/follow-up | $0.24     | 1.0 min  | **FAILED** |
-| `DEMO_FIX_TRACKING_LINK=1 pnpm ai-testers resume <run> --from-last-failure` | claire/follow-up                                   | **$0.07** | 0.4 min  | passed     |
+| Run                                                                       | Phases played                                      | Cost      | Duration | Result     |
+| ------------------------------------------------------------------------- | -------------------------------------------------- | --------- | -------- | ---------- |
+| `pnpm test:demo`                                                          | claire/order, marc/process-order, claire/follow-up | $0.24     | 1.0 min  | **FAILED** |
+| `DEMO_FIX_TRACKING_LINK=1 pnpm rolecall resume <run> --from-last-failure` | claire/follow-up                                   | **$0.07** | 0.4 min  | passed     |
 
 The full run failed at `claire/follow-up` (the tracking link gave 403) after checkpoints at the
 end of `claire/order` and `marc/process-order`. The resume restored the shop's orders and
@@ -694,6 +725,29 @@ Marc had nothing left to play and spent nothing.
   sessionStorage, IndexedDB or open tabs. A resumed tester knows its earlier phases from its own
   account of them, not from the full conversation.
 
+## Renamed from ai-testers
+
+Rolecall was called **ai-testers** up to 0.4. The scenario format did not change: a scenario
+written for ai-testers runs as is. What changed:
+
+| ai-testers                                                          | Rolecall                                                                  |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| the `ai-testers` package script                                     | `pnpm rolecall run …` (or `node src/cli.ts run …`, unchanged)             |
+| `$AIT_RUN_DIR`, `$AIT_COMPOSE_FILE`, `$AIT_CHECKPOINT_DIR` in steps | `$ROLECALL_RUN_DIR`, `$ROLECALL_COMPOSE_FILE`, `$ROLECALL_CHECKPOINT_DIR` |
+| `${AIT_MAILPIT_AUTH}` in an app compose file                        | `${ROLECALL_MAILPIT_AUTH}`                                                |
+| image `ai-testers:<hash>`, compose project `ai-testers-<date>`      | image `rolecall:<hash>`, compose project `rolecall-<date>`                |
+
+- **Old names still work.** Setup, teardown, snapshot and restore steps get both the
+  `ROLECALL_*` and the `AIT_*` variables, and `AIT_MAILPIT_AUTH` is still set for app compose
+  files. Switch to the new names when you touch a scenario; the aliases may go in a later major
+  version.
+- **Runs and checkpoints** in `runs/` keep working: the dashboard's history lists them and
+  `resume` starts from them.
+- **Clean up** the old images once you no longer need them:
+  `docker images 'ai-testers' -q | xargs docker image rm`.
+- **Remote.** GitHub redirects the old repository URL; update yours with
+  `git remote set-url origin https://github.com/tnemelclement/rolecall.git`.
+
 ## Development
 
 ```sh
@@ -707,15 +761,17 @@ Script names: `pnpm <name>` runs pnpm's own command when one has that name, what
 instead of running a `clean` script. Never name a script after a pnpm command (`clean`, `purge`,
 `install`, `update`, `remove`, `prune`, `deploy`, `setup`, `link`, `pack`, `publish`, `store`,
 `env`, `doctor`, `audit`…; the full list is in `test/scripts.test.ts`, and `pnpm help`). Use a
-prefix with a colon (`ait:images-rm`, `aitest:run`, `db:reset`), and call scripts with
+prefix with a colon (`images:rm`, `e2e:run`, `db:reset`), and call scripts with
 `pnpm run <name>` from other scripts, Makefiles and wrappers: `run` never falls back to a
 built-in. A test checks this repo's scripts and the commands in this README.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change.
 
 Node 24 runs the TypeScript sources directly (type stripping), so there is no build step.
 Layout:
 
 ```
-src/cli.ts                    pnpm ai-testers run <scenario.yaml> | dashboard
+src/cli.ts                    pnpm rolecall run <scenario.yaml> | resume <run> | dashboard
 src/scenario.ts               scenario format (Zod) and loading
 src/compose.ts                generates the run's compose file
 src/steps.ts                  setup and teardown steps (run by the CLI)

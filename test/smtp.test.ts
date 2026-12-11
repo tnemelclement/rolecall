@@ -15,7 +15,7 @@ test('a tester mail goes out over SMTP, UTF-8 intact, no header injection', asyn
   await once(server.listen(0, '127.0.0.1'), 'listening')
   t.after(() => server.close())
   const port = (server.address() as AddressInfo).port
-  const box = new Mailbox('http://127.0.0.1:1', 'a@testers.local', 'ait:pw', port)
+  const box = new Mailbox('http://127.0.0.1:1', 'a@testers.local', 'rolecall:pw', port)
   await box.send('b@testers.local', 'Commande prête\r\nBcc: x@evil.test', 'Bonjour,\n.\nÀ bientôt')
   const [mail] = received
   assert.deepEqual(mail?.commands.slice(0, 4), [

@@ -106,12 +106,12 @@ export const scenarioSchema = z.object({
     egressHosts: z.array(z.string().regex(/^(stripe|[a-z0-9-]+(\.[a-z0-9-]+)+)$/)).default([]),
     /**
      * Saves the app's state at each checkpoint (end of a passed phase), run by the CLI like a
-     * setup step, with $AIT_CHECKPOINT_DIR set: a command writes its dump there; a URL step's
+     * setup step, with $ROLECALL_CHECKPOINT_DIR set: a command writes its dump there; a URL step's
      * response body is saved there. Without it, a resume does not restore the app's data.
      */
     snapshot: z.array(step).default([]),
     /**
-     * Puts a snapshot back before a resume, with $AIT_CHECKPOINT_DIR set to the snapshot's
+     * Puts a snapshot back before a resume, with $ROLECALL_CHECKPOINT_DIR set to the snapshot's
      * folder. A URL step without `body` sends what the snapshot URL step of the same rank got.
      */
     restore: z.array(step).default([]),
@@ -309,7 +309,7 @@ export type TesterConfig = {
   httpsHosts?: string[]
   /** Set when the browser needs the egress proxy (external origins or egressHosts). */
   proxy?: { server: string; bypass: string[] }
-  /** Set by `ai-testers resume`: the phases already passed and where the tester was. */
+  /** Set by `rolecall resume`: the phases already passed and where the tester was. */
   resume?: TesterResume
 }
 

@@ -39,7 +39,7 @@ test('the feed never shows a secret value', () => {
 })
 
 test('history: lists runs, replays old ones, serves only images and reports', async (t) => {
-  const runs = mkdtempSync(join(tmpdir(), 'ait-runs-'))
+  const runs = mkdtempSync(join(tmpdir(), 'rolecall-runs-'))
   const id = '2026-12-11T10-00-00'
   mkdirSync(join(runs, id, 'claire', 'frames'), { recursive: true })
   writeFileSync(join(runs, id, 'scenario.json'), JSON.stringify({ name: 'demo-shop' }))

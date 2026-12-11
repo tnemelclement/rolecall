@@ -4,7 +4,7 @@ import { join } from 'node:path'
 /**
  * Playwright MCP `--init-page` hook: on request, writes the browser's storage state (cookies,
  * localStorage) and the current page's URL, for a checkpoint. The tester process asks by
- * creating `request` in $AIT_STATE_DIR and reads `state.json` back. Loaded once per MCP process
+ * creating `request` in $ROLECALL_STATE_DIR and reads `state.json` back. Loaded once per MCP process
  * (require cache); every new page becomes the current one.
  */
 
@@ -18,7 +18,7 @@ let current: Page | undefined
 let polling = false
 
 export default async ({ page }: { page: Page }): Promise<void> => {
-  const dir = process.env.AIT_STATE_DIR
+  const dir = process.env.ROLECALL_STATE_DIR
   if (!dir) return
   current = page
   if (polling) return

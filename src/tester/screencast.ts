@@ -17,7 +17,7 @@ type Page = { url(): string; context(): { newCDPSession(page: Page): Promise<Cdp
 const MIN_INTERVAL_MS = 400
 
 export default async ({ page }: { page: Page }): Promise<void> => {
-  const dir = process.env.AIT_FRAMES_DIR
+  const dir = process.env.ROLECALL_FRAMES_DIR
   if (!dir) return
   mkdirSync(dir, { recursive: true })
   const cdp = await page.context().newCDPSession(page)

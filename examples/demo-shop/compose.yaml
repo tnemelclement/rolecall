@@ -1,4 +1,4 @@
-# The app under test. ai-testers merges these services into the run's compose project and
+# The app under test. Rolecall merges these services into the run's compose project and
 # attaches them to the sandbox network, next to Mailpit and the testers.
 services:
   shop:

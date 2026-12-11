@@ -3,8 +3,14 @@ import type { Step } from './scenario.ts'
 
 export type StepResult = { ok: true } | { ok: false; error: string }
 
-/** The run's own secrets never reach a setup command. */
-const PRIVATE_ENV = /^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|AIT_.*)$/
+/** The run's own secrets never reach a setup command (AIT_ is the name before Rolecall). */
+const PRIVATE_ENV = /^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|ROLECALL_.*|AIT_.*)$/
+
+/** Adds the ai-testers names (AIT_RUN_DIR…) next to the ROLECALL_ ones, for older scenarios. */
+export const withLegacyNames = (env: Record<string, string>): Record<string, string> => ({
+  ...env,
+  ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k.replace(/^ROLECALL_/, 'AIT_'), v])),
+})
 
 export function stepEnv(env: NodeJS.ProcessEnv, extra: Record<string, string>): NodeJS.ProcessEnv {
   return {

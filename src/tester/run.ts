@@ -42,13 +42,13 @@ const playwrightDir = join(outDir, 'playwright')
 const shotsDir = join(outDir, 'screenshots')
 const uploadsDir = join(outDir, 'uploads')
 const transcriptFile = join(outDir, 'transcript.jsonl')
-const secretsFile = '/tmp/ai-testers-secrets.env'
-const playwrightConfig = '/tmp/ai-testers-playwright.json'
-const framesDir = '/tmp/ai-testers-frames'
+const secretsFile = '/tmp/rolecall-secrets.env'
+const playwrightConfig = '/tmp/rolecall-playwright.json'
+const framesDir = '/tmp/rolecall-frames'
 /** Browser state and summary for checkpoints (session cookies: 0600, hidden from the agent). */
 const stateDir = join(outDir, 'state')
 const resumeState = join(outDir, 'resume', 'storage-state.json')
-const screencast = process.env.AIT_SCREENCAST !== '0'
+const screencast = process.env.ROLECALL_SCREENCAST !== '0'
 
 // run.startPaused: everything is up, nothing runs (or spends) until Start is clicked.
 while (!(await orchestrator.call<{ started: boolean }>('/start')).started);
@@ -347,8 +347,8 @@ async function main(): Promise<void> {
     join(import.meta.dirname, 'browser-state.ts'),
     ...(screencast ? [join(import.meta.dirname, 'screencast.ts')] : []),
   ]
-  browserEnv.AIT_STATE_DIR = stateDir
-  if (screencast) browserEnv.AIT_FRAMES_DIR = framesDir
+  browserEnv.ROLECALL_STATE_DIR = stateDir
+  if (screencast) browserEnv.ROLECALL_FRAMES_DIR = framesDir
   const q = query({
     prompt: conversation(c),
     options: {

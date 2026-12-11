@@ -40,7 +40,7 @@ const freePort = () =>
   })
 
 test('the orchestrator authenticates every caller and keeps the run budget', async (t) => {
-  const runDir = mkdtempSync(join(tmpdir(), 'ait-'))
+  const runDir = mkdtempSync(join(tmpdir(), 'rolecall-'))
   writeFileSync(
     join(runDir, 'scenario.json'),
     JSON.stringify({ ...withoutSecrets(scenario), file: 'x', dir: 'x' }),
@@ -80,10 +80,10 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
       RUN_DIR: runDir,
       PORT: String(port),
       RELAY_PORT: String(relayPort),
-      AIT_TOKENS: JSON.stringify(tokens),
+      ROLECALL_TOKENS: JSON.stringify(tokens),
       RUNS_DIR: tmpdir(),
-      AIT_ADMIN_TOKEN: 'token-admin',
-      AIT_MAILPIT_AUTH: 'ait:pw',
+      ROLECALL_ADMIN_TOKEN: 'token-admin',
+      ROLECALL_MAILPIT_AUTH: 'rolecall:pw',
       MAILPIT_URL: `http://localhost:${(mailpit.address() as AddressInfo).port}`,
       MAILPIT_SMTP_PORT: String((smtp.server.address() as AddressInfo).port),
       ANTHROPIC_API_KEY: 'real-key',
@@ -178,7 +178,7 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
         headers: { authorization: 'Bearer token-a' },
       }).then((r) => r.json())
       assert.equal(list.length, 1)
-      assert.equal(mailpitAuth[0], `Basic ${Buffer.from('ait:pw').toString('base64')}`)
+      assert.equal(mailpitAuth[0], `Basic ${Buffer.from('rolecall:pw').toString('base64')}`)
       assert.equal((await call('/mail/m1', 'token-a')).body.otp, '482913')
       assert.equal((await call('/mail/m1', 'token-b')).status, 500)
       const sent = await call('/mail/send', 'token-a', {

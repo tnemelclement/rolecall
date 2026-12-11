@@ -120,7 +120,7 @@ export function exportTimeline(input: {
     tabs: [
       { tabId: 1, url: input.startUrl, title: input.testerId, role: 'primary', attached: true },
     ],
-    settings: { source: 'ai-testers' },
+    settings: { source: 'rolecall' },
     status: 'stopped',
     counts,
   }

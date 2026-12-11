@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
@@ -19,11 +20,11 @@ import { appServices, buildCompose, IMAGE, secretsVar, tokenVar } from './compos
 import { handleDashboard, isDashboardPath } from './dashboard/server.ts'
 import { runFailed, type TesterResult } from './orchestrator/summary.ts'
 import { loadScenario, type Step, testerConfig, withoutSecrets } from './scenario.ts'
-import { runSteps, stepEnv } from './steps.ts'
+import { runSteps, stepEnv, withLegacyNames } from './steps.ts'
 
-const USAGE = `Usage: pnpm ai-testers run <scenario.yaml> [options]
-       pnpm ai-testers resume <run> (--from <tester/phase> | --from-last-failure) [options]
-       pnpm ai-testers dashboard [--port <n>]
+const USAGE = `Usage: pnpm rolecall run <scenario.yaml> [options]
+       pnpm rolecall resume <run> (--from <tester/phase> | --from-last-failure) [options]
+       pnpm rolecall dashboard [--port <n>]
 
 run options:
   --keep                  leave the containers running after the run (docker compose down to stop them)
@@ -154,11 +155,13 @@ async function main(file: string, opts: RunOptions): Promise<number> {
   for (const [id, token] of Object.entries(tokens)) process.env[tokenVar(id)] = token
   const adminToken = secret()
   const mailpitPassword = secret()
-  process.env.AIT_TOKENS = JSON.stringify(tokens)
-  process.env.AIT_ADMIN_TOKEN = adminToken
-  process.env.AIT_MAILPIT_AUTH = `ait:${mailpitPassword}`
+  process.env.ROLECALL_TOKENS = JSON.stringify(tokens)
+  process.env.ROLECALL_ADMIN_TOKEN = adminToken
+  process.env.ROLECALL_MAILPIT_AUTH = `rolecall:${mailpitPassword}`
+  // Legacy name (ai-testers): app compose files may still read ${AIT_MAILPIT_AUTH}.
+  process.env.AIT_MAILPIT_AUTH = process.env.ROLECALL_MAILPIT_AUTH
 
-  const project = `ai-testers-${stamp.toLowerCase().replace(/[^a-z0-9]/g, '')}`
+  const project = `rolecall-${stamp.toLowerCase().replace(/[^a-z0-9]/g, '')}`
   const composeFile = join(runDir, 'compose.yaml')
   // Containers run as the host user, so they can write the bind-mounted folders on Linux too.
   const user =
@@ -190,11 +193,14 @@ async function main(file: string, opts: RunOptions): Promise<number> {
   const steps = (what: string, list: Step[], checkpointDir?: string) =>
     runSteps(list, {
       cwd: scenario.dir,
-      env: stepEnv(process.env, {
-        AIT_RUN_DIR: runDir,
-        AIT_COMPOSE_FILE: composeFile,
-        ...(checkpointDir ? { AIT_CHECKPOINT_DIR: checkpointDir } : {}),
-      }),
+      env: stepEnv(
+        process.env,
+        withLegacyNames({
+          ROLECALL_RUN_DIR: runDir,
+          ROLECALL_COMPOSE_FILE: composeFile,
+          ...(checkpointDir ? { ROLECALL_CHECKPOINT_DIR: checkpointDir } : {}),
+        }),
+      ),
       resolveUrl,
       // target.snapshot saves URL responses next to the dump, target.restore sends them back.
       ...(checkpointDir
@@ -292,7 +298,7 @@ async function main(file: string, opts: RunOptions): Promise<number> {
         phase,
         testers: scenario.testers,
         state: (await res.json()) as RunState,
-        mails: await mailpitMessages(mailpitUrl, `ait:${mailpitPassword}`),
+        mails: await mailpitMessages(mailpitUrl, `rolecall:${mailpitPassword}`),
         secrets: secretValues,
         ...(scenario.target.snapshot.length
           ? { snapshot: (dir: string) => steps('target snapshot', scenario.target.snapshot, dir) }

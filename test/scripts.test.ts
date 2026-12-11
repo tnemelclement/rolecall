@@ -28,7 +28,7 @@ test('no script is named after a pnpm built-in command', () => {
   for (const name of scripts)
     assert.ok(
       !PNPM_BUILTINS.includes(name) || RUN_SCRIPT.includes(name),
-      `script "${name}" is also a pnpm command: rename it (e.g. "ait:${name}")`,
+      `script "${name}" is also a pnpm command: rename it (e.g. "rolecall:${name}")`,
     )
 })
 

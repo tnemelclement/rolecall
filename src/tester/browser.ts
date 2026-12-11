@@ -21,7 +21,7 @@ export function trustRunCa(caFile: string, nssDir: string): void {
   mkdirSync(nssDir, { recursive: true })
   const db = `sql:${nssDir}`
   execFileSync('certutil', ['-N', '-d', db, '--empty-password'], { stdio: 'pipe' })
-  execFileSync('certutil', ['-A', '-d', db, '-n', 'ai-testers run CA', '-t', 'C,,', '-i', caFile], {
+  execFileSync('certutil', ['-A', '-d', db, '-n', 'Rolecall run CA', '-t', 'C,,', '-i', caFile], {
     stdio: 'pipe',
   })
 }

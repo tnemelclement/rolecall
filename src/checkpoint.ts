@@ -22,7 +22,7 @@ import { redact } from './tester/feed.ts'
  *   mails.json      every mail Mailpit held, as text
  *   testers/<id>/   storage-state.json (cookies, localStorage: 0600), browser.json (URL),
  *                   summary.md (what the tester did and learnt), memory.md (its notes)
- *   app/            what target.snapshot wrote ($AIT_CHECKPOINT_DIR)
+ *   app/            what target.snapshot wrote ($ROLECALL_CHECKPOINT_DIR)
  *
  * Credential values and step headers are masked (`<secret>`) in every file but app/, which holds
  * the app's own dump. Folders are 0700, files 0600, and runs/ is not committed.
@@ -258,7 +258,7 @@ export function resolvePhase(
   return { tester: matches[0] as string, phase: b as string }
 }
 
-/** Picks the checkpoint and the phase to start at, for `ai-testers resume`. */
+/** Picks the checkpoint and the phase to start at, for `rolecall resume`. */
 export function planResume(
   runDir: string,
   scenario: Pick<Scenario, 'testers'>,

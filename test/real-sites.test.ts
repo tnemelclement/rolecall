@@ -13,7 +13,7 @@ import {
   unreachablePhases,
   withoutSecrets,
 } from '../src/scenario.ts'
-import { runSteps, stepEnv } from '../src/steps.ts'
+import { runSteps, stepEnv, withLegacyNames } from '../src/steps.ts'
 
 const scenario = (body: string, env: NodeJS.ProcessEnv = {}): ResolvedScenario => ({
   ...parseScenario(body, env),
@@ -142,8 +142,16 @@ test('sameKeyAs must point at an event the tester emitted earlier', () => {
 })
 
 test('steps: commands and requests, first failure stops, secrets stay out', async () => {
-  const env = stepEnv({ PATH: process.env.PATH, CLAUDE_CODE_OAUTH_TOKEN: 't', AIT_TOKENS: 'x' }, {})
+  const env = stepEnv(
+    { PATH: process.env.PATH, CLAUDE_CODE_OAUTH_TOKEN: 't', ROLECALL_TOKENS: 'x', AIT_TOKENS: 'x' },
+    {},
+  )
   assert.deepEqual(Object.keys(env), ['PATH'])
+  // Scenarios written for ai-testers still get $AIT_RUN_DIR and friends.
+  assert.deepEqual(withLegacyNames({ ROLECALL_RUN_DIR: '/r' }), {
+    ROLECALL_RUN_DIR: '/r',
+    AIT_RUN_DIR: '/r',
+  })
   const cwd = process.cwd()
   assert.deepEqual(await runSteps([{ command: 'true', timeoutSeconds: 5 }], { cwd, env }), {
     ok: true,

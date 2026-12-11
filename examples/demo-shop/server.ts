@@ -1,5 +1,5 @@
 /**
- * Demo shop for ai-testers: a catalogue, an order form, confirmation emails, and a merchant
+ * Demo shop for Rolecall: a catalogue, an order form, confirmation emails, and a merchant
  * back-office (login by emailed code, order status, invoice upload). Zero dependencies, data in
  * memory: every restart is a clean slate, which is what a test environment should be.
  *

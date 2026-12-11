@@ -8,7 +8,7 @@ import { egressHosts, externalOrigins, type ResolvedScenario } from './scenario.
  * One image tag per checkout: two clones or worktrees running at once must not rebuild each
  * other's image in the middle of a run.
  */
-export const IMAGE = `ai-testers:${createHash('sha256')
+export const IMAGE = `rolecall:${createHash('sha256')
   .update(resolve(import.meta.dirname, '..'))
   .digest('hex')
   .slice(0, 12)}`
@@ -28,14 +28,14 @@ const SHARED_NETWORKS = ['sandbox', 'egress']
 
 /** Env var (in the CLI's environment) holding a tester's credentials as JSON. Never on disk. */
 export const secretsVar = (testerId: string) =>
-  `AIT_SECRETS_${testerId.toUpperCase().replace(/-/g, '_')}`
+  `ROLECALL_SECRETS_${testerId.toUpperCase().replace(/-/g, '_')}`
 
 /** A `${VAR}` reference that docker compose fills from the CLI's environment. */
 const composeVar = (name: string) => `\${${name}}`
 
 /** Env var holding a tester's bus token (also its placeholder API credential). Never on disk. */
 export const tokenVar = (testerId: string) =>
-  `AIT_TOKEN_${testerId.toUpperCase().replace(/-/g, '_')}`
+  `ROLECALL_TOKEN_${testerId.toUpperCase().replace(/-/g, '_')}`
 
 /** Hosts the egress proxy opens tunnels to: external origins and egressHosts. */
 export function egressAllowlist(scenario: ResolvedScenario, services: string[]): string[] {
@@ -124,7 +124,7 @@ export function buildCompose(
       environment: {
         MP_SMTP_AUTH_ACCEPT_ANY: '1',
         MP_SMTP_AUTH_ALLOW_INSECURE: '1',
-        MP_UI_AUTH: composeVar('AIT_MAILPIT_AUTH'),
+        MP_UI_AUTH: composeVar('ROLECALL_MAILPIT_AUTH'),
       },
       ports: [localOnly('8025')],
       networks: SHARED_NETWORKS,
@@ -139,10 +139,10 @@ export function buildCompose(
         ANTHROPIC_API_KEY: credential === 'apiKey' ? null : '',
         CLAUDE_CODE_OAUTH_TOKEN: credential === 'oauthToken' ? null : '',
         // Bus tokens of every tester, the CLI's admin token, Mailpit's password: env only.
-        AIT_TOKENS: composeVar('AIT_TOKENS'),
-        AIT_ADMIN_TOKEN: composeVar('AIT_ADMIN_TOKEN'),
-        AIT_MAILPIT_AUTH: composeVar('AIT_MAILPIT_AUTH'),
-        AIT_RUN_ID: basename(runDir),
+        ROLECALL_TOKENS: composeVar('ROLECALL_TOKENS'),
+        ROLECALL_ADMIN_TOKEN: composeVar('ROLECALL_ADMIN_TOKEN'),
+        ROLECALL_MAILPIT_AUTH: composeVar('ROLECALL_MAILPIT_AUTH'),
+        ROLECALL_RUN_ID: basename(runDir),
       },
       // The other runs, read-only: the dashboard's history.
       volumes: [`${runDir}:/run-out`, `${dirname(runDir)}:/runs:ro`],
@@ -198,7 +198,7 @@ export function buildCompose(
       environment: {
         TESTER_ID: t.id,
         LIVE: scenario.live ? '1' : '0',
-        AIT_SCREENCAST: opts.screencast === false ? '0' : '1',
+        ROLECALL_SCREENCAST: opts.screencast === false ? '0' : '1',
         HOME: '/tmp',
         ANTHROPIC_BASE_URL: 'http://orchestrator:4002',
         // The tester's bus token, interpolated by docker compose from the CLI's environment.

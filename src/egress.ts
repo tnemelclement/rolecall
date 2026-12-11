@@ -17,7 +17,7 @@ export function startEgressProxy(port: number, allow: string[]): Server {
   const server = createServer((req, res) => {
     // Plain HTTP through the proxy is refused: external origins must be https.
     console.log(`[egress] refused ${req.method} ${req.url}`)
-    res.writeHead(403).end('ai-testers egress: https only, allowed hosts only')
+    res.writeHead(403).end('rolecall egress: https only, allowed hosts only')
   })
   server.on('connect', (req, client, head) => {
     const host = allowedTunnel(req.url ?? '', allow)

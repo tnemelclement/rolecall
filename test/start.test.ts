@@ -51,7 +51,7 @@ const freePort = () =>
 
 test('a paused run starts on the dashboard click; setup time is the scenario’s', async (t) => {
   const scenario = parseScenario(yaml('run: { startPaused: true, setupTimeoutMinutes: 0.01 }'))
-  const runDir = mkdtempSync(join(tmpdir(), 'ait-'))
+  const runDir = mkdtempSync(join(tmpdir(), 'rolecall-'))
   writeFileSync(
     join(runDir, 'scenario.json'),
     JSON.stringify({ ...withoutSecrets(scenario), file: 'x', dir: 'x' }),
@@ -63,8 +63,8 @@ test('a paused run starts on the dashboard click; setup time is the scenario’s
       RUN_DIR: runDir,
       PORT: String(port),
       RELAY_PORT: String(await freePort()),
-      AIT_TOKENS: JSON.stringify({ a: 'token-a' }),
-      AIT_ADMIN_TOKEN: 'token-admin',
+      ROLECALL_TOKENS: JSON.stringify({ a: 'token-a' }),
+      ROLECALL_ADMIN_TOKEN: 'token-admin',
       RUNS_DIR: tmpdir(),
       ANTHROPIC_API_KEY: 'k',
     },

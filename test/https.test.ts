@@ -81,7 +81,7 @@ test('the proxy serves https with a run CA and forwards to the http app', async 
   }).listen(0, '127.0.0.1')
   t.after(() => app.close())
   await new Promise((r) => app.once('listening', r))
-  const tlsDir = mkdtempSync(join(tmpdir(), 'ait-tls-'))
+  const tlsDir = mkdtempSync(join(tmpdir(), 'rolecall-tls-'))
   const port = 20000 + Math.floor(Math.random() * 20000)
   const proxy = spawn('node', ['src/tls-proxy.ts'], {
     env: {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ai-testers control room</title>
+<title>Rolecall control room</title>
 <style>
 :root {
   --bg: #0a0d12; --panel: #10151c; --panel2: #141a23; --line: #1f2833; --line2: #2a3542;
@@ -167,7 +167,7 @@ aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-ro
 </head>
 <body>
 <header>
-  <div class="brand"><b>ai-testers</b> control room</div>
+  <div class="brand"><b>Rolecall</b> control room</div>
   <div><div class="run-name" id="runName">…</div><div class="run-desc" id="runDesc"></div></div>
   <span class="pill" id="mode">connecting</span>
   <div class="spacer"></div>
@@ -468,7 +468,7 @@ function render() {
   } else if (s.end) {
     layout.banner.hidden = false
     layout.banner.replaceChildren(h('b', {}, 'Run finished: '), s.end.reason || '',
-      mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm ai-testers dashboard' : '',
+      mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm rolecall dashboard' : '',
       resumeNote(s))
   } else if (s.resumedFrom) {
     layout.banner.hidden = false

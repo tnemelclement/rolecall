@@ -1,6 +1,6 @@
 # Security
 
-ai-testers points an AI agent at web pages and emails. Treat everything the agent reads as
+Rolecall points an AI agent at web pages and emails. Treat everything the agent reads as
 untrusted: a page can contain instructions aimed at the agent (prompt injection). The
 README's "Guardrails and threat model" section lists what limits the damage. This file lists
 what is **not** covered yet.
