@@ -76,6 +76,12 @@ pnpm install
 pnpm test:demo              # or: make demo
 ```
 
+**Authentication.** ai-testers uses an Anthropic API key (`ANTHROPIC_API_KEY`), billed per
+token: this is the supported mode. For personal experiments only, you can instead put a
+token from your own Claude subscription in `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`);
+when it is set, it is used instead of the key. Do not use a subscription token for a team, a
+client, CI or anything you distribute: use an API key.
+
 The first run builds the tester image (Chromium included, about 2 minutes). The CLI prints the
 Mailpit URL so you can read the emails while the testers work, streams the orchestrator's log,
 then prints the summary. Results land in `runs/<date>/`:
@@ -181,8 +187,8 @@ See `examples/demo-shop/personas/` for two complete personas.
 ## Guardrails
 
 - **API key from the environment only.** `.env` is git-ignored; the compose file passes
-  `ANTHROPIC_API_KEY` through from your shell and never writes it to disk.
-  `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) works too.
+  `ANTHROPIC_API_KEY` (or the personal `CLAUDE_CODE_OAUTH_TOKEN`, see Quick start) through
+  from your shell and never writes it to disk. Only one of the two reaches the containers.
 - **Network allowlist.** Testers sit on an internal Docker network with no route out: their
   browsers can reach the app and Mailpit, nothing else. The agent reaches the Anthropic API
   through the orchestrator's CONNECT proxy, which only opens `api.anthropic.com:443` (plus

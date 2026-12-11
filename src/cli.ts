@@ -20,8 +20,12 @@ function sh(cmd: string, args: string[], opts: { quiet?: boolean } = {}): string
 async function run(file: string, keep: boolean): Promise<void> {
   const envFile = join(repoRoot, '.env')
   if (existsSync(envFile)) process.loadEnvFile(envFile)
-  if (!process.env.ANTHROPIC_API_KEY && !process.env.CLAUDE_CODE_OAUTH_TOKEN)
-    throw new Error('Set ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) in .env or the environment')
+  // One credential only, so the CLI in the containers cannot pick the other one: the
+  // subscription token when it is set (personal use), the API key otherwise.
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) delete process.env.ANTHROPIC_API_KEY
+  else if (process.env.ANTHROPIC_API_KEY) delete process.env.CLAUDE_CODE_OAUTH_TOKEN
+  else throw new Error('Set ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) in .env or the environment')
+  console.log(`  Auth: ${process.env.CLAUDE_CODE_OAUTH_TOKEN ? 'subscription token' : 'API key'}`)
 
   const scenario = loadScenario(file)
   const stamp = new Date().toISOString().slice(0, 19).replaceAll(':', '-')

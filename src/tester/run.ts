@@ -41,7 +41,9 @@ const limits = testerLimits(scenario, tester)
 const outDir = join(runDir, testerId)
 const playwrightDir = join(outDir, 'playwright')
 const memoryDir = join(personaDir, 'memory')
+const shotsDir = join(outDir, 'screenshots')
 mkdirSync(playwrightDir, { recursive: true })
+mkdirSync(shotsDir, { recursive: true })
 mkdirSync(memoryDir, { recursive: true })
 
 const startedAt = Date.now()
@@ -152,12 +154,23 @@ async function main(): Promise<void> {
     abort.abort()
   }, limits.maxMinutes * 60_000)
 
+  // Same environment minus the proxy and the credentials: the browser has no use for either.
+  const browserEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      (e): e is [string, string] =>
+        e[1] !== undefined && !/^(https?_proxy|no_proxy|anthropic_|claude_code_oauth)/i.test(e[0]),
+    ),
+  )
   const playwrightArgs = [
     join(import.meta.dirname, '../../node_modules/@playwright/mcp/cli.js'),
     '--browser=chromium',
     '--no-sandbox',
     '--isolated',
-    '--save-trace',
+    // Trace tools (browser_start_tracing / stop) and a session log in the output folder.
+    '--caps=devtools',
+    '--save-session',
+    // The container only holds the persona and run folders; uploads come from /persona.
+    '--allow-unrestricted-file-access',
     `--output-dir=${playwrightDir}`,
     `--allowed-origins=${scenario.target.allowedOrigins.join(';')}`,
     '--viewport-size=1280x800',
@@ -168,7 +181,9 @@ async function main(): Promise<void> {
     options: {
       model: scenario.model,
       systemPrompt: prompt,
-      cwd: personaDir,
+      // Relative screenshot filenames land straight in screenshots/.
+      cwd: shotsDir,
+      additionalDirectories: [personaDir],
       settingSources: [],
       tools: ['Read', 'Write', 'Edit', 'Glob'],
       canUseTool,
@@ -179,7 +194,7 @@ async function main(): Promise<void> {
         playwright: {
           command: 'node',
           args: playwrightArgs,
-          env: { PATH: env('PATH'), HOME: env('HOME', '/tmp'), DISPLAY: env('DISPLAY', ':99') },
+          env: browserEnv,
         },
         tester: testerTools({
           testerId,
@@ -259,8 +274,6 @@ function finish(): void {
   writeFileSync(join(outDir, 'report.md'), `${header}\n${report.trim()}\n${log}`)
 
   // Screenshots out of the Playwright output folder, in shooting order.
-  const shotsDir = join(outDir, 'screenshots')
-  mkdirSync(shotsDir, { recursive: true })
   for (const file of listFiles(playwrightDir).filter((f) => /\.(png|jpe?g)$/i.test(f)))
     cpSync(file, join(shotsDir, file.split('/').pop() as string))
 

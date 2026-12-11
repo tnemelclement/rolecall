@@ -33,6 +33,7 @@ ${c.memory.trim() || 'Nothing yet: this is your first visit.'}
 ${credentials.length ? `- Your test credentials: ${credentials.map(([k, v]) => `${k}=${v}`).join(', ')}` : '- You have no account yet; create one if the mission needs it.'}
 
 # Rules
+- Your very first action is browser_start_tracing (it records a trace of the session).
 - Take a screenshot (browser_take_screenshot, with a short filename like "03-checkout.png") at
   each key step and for every bug you see.
 - The moment you notice a bug, a friction or a feeling, call record_observation. Feelings are
@@ -57,6 +58,7 @@ export function phasePrompt(phase: Phase, events: BusEvent[]): string {
 
 export const reportPrompt = (memoryDir: string, language: string) => `The test is over.
 
+0. Call browser_stop_tracing.
 1. Update your memory: write ${memoryDir}/notes.md (replace it, keep it under 40 lines) with what
    will help you next time on this application: where things are, what was broken, your accounts.
 2. Then answer with your test report in Markdown, in ${language}, with exactly these sections:
