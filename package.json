@@ -1,0 +1,32 @@
+{
+  "name": "ai-testers",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI testers for web apps: Claude agents with a persona, a browser and a mailbox, coordinated on multi-role scenarios",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@10.24.0",
+  "scripts": {
+    "ai-testers": "node src/cli.ts",
+    "test:demo": "node src/cli.ts run examples/demo-shop/scenario.yaml",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc",
+    "lint": "biome check .",
+    "format": "biome check --write ."
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332",
+    "@playwright/mcp": "0.0.86",
+    "playwright-core": "1.66.0-alpha-2026-11-18",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@types/node": "24.19.4",
+    "typescript": "6.0.3"
+  }
+}

@@ -1,0 +1,5 @@
+node_modules
+runs/
+.env
+examples/**/memory/*
+!examples/**/memory/.gitkeep

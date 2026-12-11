@@ -1,0 +1,45 @@
+# Demo: a customer orders, the merchant processes the order, the customer follows it.
+# Run it with `pnpm test:demo` from the repository root.
+name: demo-shop
+description: Customer order and merchant back-office on the demo shop
+language: English
+model: claude-sonnet-5-5
+
+target:
+  compose: ./compose.yaml
+  allowedOrigins:
+    - http://shop:3000
+
+limits:
+  maxTurns: 45
+  maxMinutes: 15
+  maxBudgetUsd: 2
+
+testers:
+  - id: claire
+    persona: ./personas/claire
+    startUrl: http://shop:3000/
+    phases:
+      - id: order
+        mission: |
+          Buy two stoneware mugs as a birthday gift for your sister, delivered to her address.
+          Look around the shop the way you normally would before buying. After ordering, check
+          that you received the confirmation email and that it matches what you ordered.
+        emits: [order.placed]
+      - id: follow-up
+        waitFor: [order.shipped]
+        mission: |
+          The shop says your order has shipped. Find the shipping email, follow its tracking
+          link, check the status, and download the invoice if one is available.
+
+  - id: marc
+    persona: ./personas/marc
+    startUrl: http://shop:3000/admin
+    phases:
+      - id: process-order
+        waitFor: [order.placed]
+        mission: |
+          A customer just ordered. Log in to the back-office, find the new order and check it.
+          Set it to "In preparation", upload the invoice PDF from your documents, then set it to
+          "Shipped" so the customer is told.
+        emits: [order.shipped]
