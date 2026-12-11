@@ -33,6 +33,7 @@ const orchestratorUrl = process.env.ORCHESTRATOR_URL ?? 'http://orchestrator:400
 const memoryDir = join(personaDir, 'memory')
 const playwrightDir = join(outDir, 'playwright')
 const shotsDir = join(outDir, 'screenshots')
+const uploadsDir = join(outDir, 'uploads')
 const transcriptFile = join(outDir, 'transcript.jsonl')
 const secretsFile = '/tmp/ai-testers-secrets.env'
 
@@ -118,6 +119,14 @@ async function main(): Promise<void> {
   config = c
   mkdirSync(playwrightDir, { recursive: true })
   mkdirSync(shotsDir, { recursive: true })
+  // Playwright MCP only uploads from its roots (the working folder): copy the persona's files
+  // there instead of opening the whole file system to the browser.
+  mkdirSync(uploadsDir, { recursive: true })
+  for (const file of [
+    ...listFiles(join(personaDir, 'docs')),
+    ...listFiles(join(personaDir, 'photos')),
+  ])
+    cpSync(file, join(uploadsDir, file.split('/').pop() as string))
   // The notes are written by the agent: never commit them, wherever the persona folder lives.
   writeFileSync(join(memoryDir, '.gitignore'), '*\n')
 
@@ -133,7 +142,7 @@ async function main(): Promise<void> {
     config: c,
     persona: readFileSync(join(personaDir, 'persona.md'), 'utf8'),
     memory: existsSync(memoryFile) ? readFileSync(memoryFile, 'utf8') : '',
-    files: [...listFiles(join(personaDir, 'docs')), ...listFiles(join(personaDir, 'photos'))],
+    files: listFiles(uploadsDir),
     email: mailbox.address,
     peers: c.peers,
   })
@@ -169,8 +178,8 @@ async function main(): Promise<void> {
     options: {
       model: c.model,
       systemPrompt: prompt,
-      // Relative screenshot filenames land straight in screenshots/; uploads come from /persona.
-      cwd: shotsDir,
+      // The tester's own folder: Playwright's file root (uploads/) and screenshot destination.
+      cwd: outDir,
       additionalDirectories: [personaDir],
       settingSources: [],
       tools: ['Read', 'Write', 'Edit', 'Glob'],
@@ -257,7 +266,9 @@ function finish(): void {
     : ''
   try {
     writeFileSync(join(outDir, 'report.md'), `${header}\n${report.trim()}\n${log}`)
-    for (const file of listFiles(playwrightDir).filter((f) => /\.(png|jpe?g)$/i.test(f)))
+    for (const file of [...listFiles(playwrightDir), ...listFiles(outDir)].filter((f) =>
+      /\.(png|jpe?g)$/i.test(f),
+    ))
       cpSync(file, join(shotsDir, file.split('/').pop() as string))
     exportTimeline({
       outDir,

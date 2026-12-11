@@ -235,13 +235,15 @@ Set `maxBudgetUsd` to bound it.
 
 ### Measured run
 
-A real run of `pnpm test:demo` (2026-12-11, Claude Sonnet 5.5, 2 testers, 3 phases):
+A real run of `pnpm test:demo` (2026-12-11, Claude Sonnet 5.5, 2 testers, 3 phases). It ran on
+a Claude subscription token, so the dollar amounts are the SDK's estimate of the same run with an
+API key:
 
 | Tester            | Phases           | Turns | Cost      | Duration |
 | ----------------- | ---------------- | ----- | --------- | -------- |
-| claire (customer) | order, follow-up | 27    | $0.16     | 0.9 min  |
-| marc (merchant)   | process-order    | 29    | $0.16     | 0.8 min  |
-| **Total**         |                  | 56    | **$0.32** | 1.0 min  |
+| claire (customer) | order, follow-up | 31    | $0.12     | 1.0 min  |
+| marc (merchant)   | process-order    | 31    | $0.12     | 0.8 min  |
+| **Total**         |                  | 62    | **$0.24** | 1.0 min  |
 
 Claire ordered two mugs and emitted `order.placed`. That unlocked Marc's phase: he logged in
 with the code from his email, uploaded the invoice and shipped the order. Then he emitted
@@ -252,9 +254,11 @@ the tracking link in the shipping email has no token.
 | ------------------------------------------------------ | --------------------------------------------------- |
 | ![Access denied](docs/demo-run/claire-03-tracking.png) | ![Order shipped](docs/demo-run/marc-02-shipped.png) |
 
-The same run also shows the limits. Nobody found the other planted bug (quantity 0 accepted),
-and Marc reported a missing "Saved." banner that his own screenshot shows. Budget for longer
-scenarios accordingly: a few dollars per tester for a 15-minute session.
+The same runs also show the limits. Nobody found the other planted bug (quantity 0 accepted).
+In this run Claire reported the invoice as "a blank page": headless Chromium has no PDF viewer,
+so that is a false positive. In an earlier run, Marc reported a missing "Saved." banner that
+his own screenshot shows. Budget for longer scenarios accordingly: a few dollars per tester for
+a 15-minute session.
 
 ## Limits
 

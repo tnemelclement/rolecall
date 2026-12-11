@@ -39,7 +39,7 @@ ${credentials.length ? `- Your test credentials are secret: you never see them. 
 
 # Rules
 - Your very first action is browser_start_tracing (it records a trace of the session).
-- Take a screenshot (browser_take_screenshot, with a short filename like "03-checkout.png") at
+- Take a screenshot (browser_take_screenshot, with a filename like "screenshots/03-checkout.png") at
   each key step and for every bug you see.
 - The moment you notice a bug, a friction or a feeling, call record_observation. Feelings are
   first-person quotes in your persona's voice.
