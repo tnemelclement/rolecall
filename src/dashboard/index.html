@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-testers control room</title>
+<style>
+:root {
+  --bg: #0a0d12; --panel: #10151c; --panel2: #141a23; --line: #1f2833; --line2: #2a3542;
+  --text: #dbe3ec; --muted: #7f8c9b; --dim: #56626f;
+  --cyan: #4fc3f7; --green: #3ddc97; --red: #ff5d6c; --amber: #ffb547; --violet: #b49cff;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+/* biome-ignore lint/complexity/noImportantStyles: the hidden attribute must beat display rules */
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 13px/1.45 system-ui, -apple-system, 'Segoe UI', sans-serif; }
+button { font: inherit; color: inherit; cursor: pointer; }
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+
+header { display: flex; align-items: center; gap: 16px; padding: 10px 18px;
+  border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+.brand { font-weight: 600; letter-spacing: .02em; white-space: nowrap; }
+.brand b { color: var(--cyan); }
+.run-name { font-weight: 600; font-size: 15px; }
+.run-desc { color: var(--muted); font-size: 12px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 99px;
+  font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+  border: 1px solid var(--line2); color: var(--muted); white-space: nowrap; }
+.pill.live { color: var(--red); border-color: #5a2630; }
+.pill.live::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--red);
+  animation: blink 1.2s infinite; }
+.pill.replay { color: var(--violet); border-color: #3b3360; }
+.pill.done { color: var(--green); border-color: #1f4a3a; }
+.pill.failed { color: var(--red); border-color: #5a2630; }
+@keyframes blink { 50% { opacity: .25; } }
+.spacer { flex: 1; }
+.stat { text-align: right; white-space: nowrap; }
+.stat .k { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); }
+.stat .v { font-family: var(--mono); font-size: 14px; }
+.budget { width: 150px; }
+.bar { height: 5px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 4px; }
+.bar > i { display: block; height: 100%; background: var(--green); width: 0; transition: width .4s; }
+.bar.warn > i { background: var(--amber); } .bar.over > i { background: var(--red); }
+.btn { border: 1px solid var(--line2); background: var(--panel2); border-radius: 6px; padding: 6px 12px; }
+.btn:hover { border-color: var(--cyan); }
+.btn.danger { border-color: #5a2630; color: var(--red); }
+.btn.danger:hover { background: #2a1217; }
+.btn.danger.armed { background: var(--red); color: #fff; }
+.btn:disabled { opacity: .4; cursor: default; }
+
+main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 14px; padding: 14px 18px 18px;
+  min-height: calc(100% - 58px); }
+.banner { grid-column: 1 / -1; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line2);
+  background: var(--panel2); color: var(--muted); }
+.banner b { color: var(--text); }
+
+.mosaic { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; align-content: start; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+  cursor: zoom-in; transition: border-color .2s; display: flex; flex-direction: column; }
+.tile:hover { border-color: var(--line2); }
+.tile.s-acting { border-color: #1e4a5e; }
+.tile.s-crashed { border-color: #5a2630; }
+.tile-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+.who { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.role { font-size: 11px; color: var(--muted); border: 1px solid var(--line2); border-radius: 4px; padding: 0 6px; white-space: nowrap; }
+.state { margin-left: auto; font-size: 11px; font-weight: 600; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.state::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.st-acting { color: var(--cyan); } .st-acting::before { animation: blink 1s infinite; }
+.st-waiting { color: var(--amber); } .st-finished { color: var(--green); }
+.st-crashed { color: var(--red); } .st-capped { color: var(--violet); } .st-idle { color: var(--dim); }
+.screen { position: relative; aspect-ratio: 16 / 10; background: #05070a; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.screen img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.screen .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); font-size: 12px; }
+.screen .last { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 10px 7px;
+  background: linear-gradient(transparent, rgba(5,7,10,.92)); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile-foot { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; padding: 7px 10px; font-size: 12px; align-items: center; }
+.phase-tag { font-family: var(--mono); color: var(--text); white-space: nowrap; }
+.url { font-family: var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.meters { font-family: var(--mono); color: var(--muted); white-space: nowrap; }
+
+.feeds { grid-column: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; min-height: 0; }
+.panel h2 { margin: 0; padding: 9px 12px; font-size: 11px; font-weight: 600; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+.panel h2 .count { margin-left: auto; font-family: var(--mono); color: var(--dim); }
+.scroll { overflow-y: auto; padding: 6px 0; }
+.feed { height: 300px; }
+.line { display: grid; grid-template-columns: 52px 18px 1fr; gap: 6px; padding: 3px 12px; font-size: 12.5px; }
+.line .t { font-family: var(--mono); color: var(--dim); font-size: 11px; padding-top: 1px; }
+.line .i { text-align: center; }
+.k-say .x { color: var(--text); font-style: italic; }
+.k-act .x { color: #9fb3c8; font-family: var(--mono); font-size: 12px; }
+.k-bug .x { color: var(--red); } .k-ux .x { color: var(--amber); } .k-feeling .x { color: var(--violet); }
+.k-phase .x { color: var(--cyan); font-weight: 600; }
+
+aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-row: 2 / span 2; grid-column: 2; }
+.tl { max-height: 420px; }
+.ph-row { padding: 6px 12px 4px; }
+.ph-row .who { font-size: 12px; margin-bottom: 4px; }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chip { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line2); color: var(--muted); }
+.chip.running { color: var(--cyan); border-color: #1e4a5e; }
+.chip.waiting { color: var(--amber); border-color: #5a4320; }
+.chip.passed { color: var(--green); border-color: #1f4a3a; background: #0f2219; }
+.chip.failed { color: var(--red); border-color: #5a2630; background: #22101a; }
+.chip.notjudged { color: var(--amber); border-color: #5a4320; }
+.chip.done { color: var(--text); }
+.chip.skipped { text-decoration: line-through; }
+.ev { display: grid; grid-template-columns: 52px 1fr; gap: 6px; padding: 3px 12px; font-size: 12px; }
+.ev .t { font-family: var(--mono); color: var(--dim); font-size: 11px; }
+.ev .bus { color: var(--violet); font-family: var(--mono); }
+.ev .rdv { color: var(--green); }
+.ev .fail { color: var(--red); }
+.issues, .mails { max-height: 260px; }
+.issue { padding: 6px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.issue:last-child { border-bottom: 0; }
+.issue .meta { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.tag { font-size: 10px; font-weight: 700; letter-spacing: .06em; padding: 0 5px; border-radius: 3px; margin-right: 6px; }
+.tag.bug { background: #3a1219; color: var(--red); } .tag.ux { background: #3a2a10; color: var(--amber); }
+.mail { padding: 6px 12px; border-bottom: 1px solid var(--line); cursor: pointer; font-size: 12.5px; }
+.mail:hover { background: var(--panel2); }
+.mail .meta { font-size: 11px; color: var(--muted); }
+.none { padding: 10px 12px; color: var(--dim); font-size: 12px; }
+
+.scrubber { position: sticky; bottom: 0; display: flex; gap: 12px; align-items: center; padding: 10px 18px;
+  background: var(--panel); border-top: 1px solid var(--line); z-index: 5; }
+.scrubber input[type=range] { flex: 1; accent-color: var(--violet); }
+
+.modal { position: fixed; inset: 0; background: rgba(3,5,8,.86); z-index: 20; display: none; padding: 24px; }
+.modal.open { display: flex; gap: 16px; }
+.modal .big { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: 8px; }
+.modal .big .screen { flex: 1; aspect-ratio: auto; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.modal .side { width: 420px; display: flex; flex-direction: column; }
+.modal .side .scroll { flex: 1; }
+.modal .close { position: absolute; top: 14px; right: 18px; }
+.mailbody { white-space: pre-wrap; font-family: var(--mono); font-size: 12px; padding: 12px; overflow: auto; }
+
+.history { grid-column: 1 / -1; }
+.runs { width: 100%; border-collapse: collapse; }
+.runs th, .runs td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.runs th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; font-weight: 600; }
+.runs tr.click { cursor: pointer; } .runs tr.click:hover td { background: var(--panel2); }
+
+@media (max-width: 1100px) {
+  main { grid-template-columns: 1fr; }
+  aside { grid-column: 1; grid-row: auto; }
+  .mosaic, .feeds { grid-template-columns: 1fr; }
+  .run-desc, .brand { display: none; }
+  .modal.open { flex-direction: column; padding: 56px 12px 12px; }
+  .modal .side { width: auto; flex: 1; min-height: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><b>ai-testers</b> control room</div>
+  <div><div class="run-name" id="runName">…</div><div class="run-desc" id="runDesc"></div></div>
+  <span class="pill" id="mode">connecting</span>
+  <div class="spacer"></div>
+  <div class="stat"><div class="k">Elapsed</div><div class="v" id="elapsed">0:00</div></div>
+  <div class="stat"><div class="k">Turns</div><div class="v" id="turns">0</div></div>
+  <div class="stat budget"><div class="k">Spend / run budget</div><div class="v" id="spend">$0.00</div>
+    <div class="bar" id="budgetBar"><i></i></div></div>
+  <button type="button" class="btn" id="historyBtn">History</button>
+  <button type="button" class="btn danger" id="stopBtn" hidden>Stop run</button>
+</header>
+<main id="main"></main>
+<div class="scrubber" id="scrubber" hidden>
+  <button type="button" class="btn" id="playBtn">▶ Play</button>
+  <select class="btn" id="speed"><option value="4">4×</option><option value="16" selected>16×</option><option value="60">60×</option></select>
+  <input type="range" id="seek" min="0" max="1000" value="1000">
+  <span class="mono muted" id="seekLabel"></span>
+</div>
+<div class="modal" id="modal"></div>
+
+<script>
+'use strict'
+const token = new URLSearchParams(location.search).get('token') || ''
+const $ = (id) => document.getElementById(id)
+const api = (path, init = {}) =>
+  fetch(path, { ...init, headers: { ...(init.headers || {}), authorization: `Bearer ${token}` } })
+const withToken = (path) => `${path}${path.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+
+/** DOM builder: text always goes through textContent, never innerHTML (agent text is untrusted). */
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === undefined || v === null || v === false) continue
+    if (k === 'class') el.className = v
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v)
+    else el.setAttribute(k, v)
+  }
+  for (const kid of kids.flat()) if (kid !== undefined && kid !== null && kid !== false)
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)))
+  return el
+}
+const clock = (ms) => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = String(s % 60).padStart(2, '0')
+  return hh ? `${hh}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`
+}
+const money = (n) => `$${(n || 0).toFixed(2)}`
+const shortUrl = (u) => { try { const x = new URL(u); return x.host + x.pathname } catch { return u || '' } }
+
+// ---------------------------------------------------------------- state from events
+let mode = 'live'          // live | replay | history
+let events = []            // all events received (live) or loaded (replay)
+let cursor = Infinity      // replay: show events with at <= cursor
+let replayRun = null
+const frameSeq = {}        // live: latest frame seq per tester
+
+function reduce(list) {
+  const s = { run: null, testers: {}, order: [], timeline: [], issues: [], mails: [], end: null,
+    total: 0, t0: 0, now: 0 }
+  const T = (id) => {
+    s.testers[id] ??= {
+    id, persona: id, phases: {}, phase: null, state: null, url: '', cost: 0, turns: 0,
+    feed: [], result: null, frameFile: null, maxBudgetUsd: 0 }
+    return s.testers[id]
+  }
+  for (const e of list) {
+    s.now = e.at
+    switch (e.type) {
+      case 'run': {
+        s.run = e.scenario; s.t0 = e.startedAt || e.at; s.runId = e.runId
+        for (const t of e.scenario.testers || []) {
+          const x = T(t.id); x.persona = t.persona || t.id; x.email = t.email
+          x.maxBudgetUsd = t.maxBudgetUsd; x.plan = t.phases || []
+          s.order.push(t.id)
+        }
+        break
+      }
+      case 'phase': {
+        const x = T(e.tester); const prev = x.phases[e.phase]
+        x.phases[e.phase] = { state: e.state, verdict: e.verdict || prev?.verdict, note: e.note }
+        x.phase = e.phase; x.state = e.state
+        if (e.state === 'starting' && prev?.state === 'waiting') {
+          const wanted = (x.plan.find((p) => p.id === e.phase)?.waitFor || []).map((w) => w.event)
+          s.timeline.push({ at: e.at, kind: 'rdv', text: `${e.tester}/${e.phase} unblocked by ${wanted.join(', ')}` })
+        } else if (e.state === 'waiting') {
+          const wanted = (x.plan.find((p) => p.id === e.phase)?.waitFor || []).map((w) => w.event)
+          s.timeline.push({ at: e.at, kind: 'wait', text: `${e.tester}/${e.phase} waits for ${wanted.join(', ')}` })
+        } else if (e.state === 'running') {
+          s.timeline.push({ at: e.at, kind: 'start', text: `${e.tester}/${e.phase} started` })
+          x.feed.push({ at: e.at, kind: 'phase', text: `Phase ${e.phase}` })
+        } else if (e.state === 'done') {
+          s.timeline.push({ at: e.at, kind: e.verdict === 'failed' ? 'fail' : 'end',
+            text: `${e.tester}/${e.phase} done${e.verdict ? `: ${e.verdict}` : ''}` })
+        } else if (e.state === 'skipped') {
+          s.timeline.push({ at: e.at, kind: 'fail', text: `${e.tester}/${e.phase} skipped${e.note ? ` (${e.note})` : ''}` })
+        }
+        break
+      }
+      case 'bus': {
+        const b = e.event
+        s.timeline.push({ at: e.at, kind: 'bus', text: `${b.name}${b.key ? ` #${b.key}` : ''} from ${b.from}` })
+        break
+      }
+      case 'feed': {
+        const x = T(e.tester)
+        x.feed.push({ at: e.at, kind: e.kind, text: e.text })
+        if (e.kind === 'bug' || e.kind === 'ux') s.issues.push({ at: e.at, tester: e.tester, kind: e.kind, text: e.text })
+        break
+      }
+      case 'cost': { const x = T(e.tester); x.cost = e.costUsd || 0; x.turns = e.turns || x.turns; break }
+      case 'frame': { const x = T(e.tester); if (e.url) x.url = e.url; if (e.file) x.frameFile = e.file; break }
+      case 'mail': s.mails.push(e); break
+      case 'done': {
+        const x = T(e.tester); x.result = e.result
+        x.cost = e.result?.costUsd ?? x.cost; x.turns = e.result?.turns || x.turns
+        for (const p of e.result?.phases || []) x.phases[p.id] = { ...x.phases[p.id], state: p.state, verdict: p.verdict }
+        break
+      }
+      case 'end': s.end = e; break
+    }
+  }
+  for (const id of Object.keys(s.testers)) if (!s.order.includes(id)) s.order.push(id)
+  s.total = Object.values(s.testers).reduce((a, x) => a + (x.cost || 0), 0)
+  return s
+}
+
+function status(x) {
+  if (x.result) return { failed: ['crashed', 'crashed'], capped: ['capped', 'capped'] }[x.result.status] || ['finished', 'finished']
+  if (x.state === 'waiting') return ['waiting', 'waiting for an event']
+  if (x.state === 'starting' || x.state === 'running') return ['acting', 'acting']
+  if (x.state === 'done' || x.state === 'skipped') return ['acting', 'between phases']
+  return ['idle', 'starting']
+}
+const splitPersona = (p) => {
+  const parts = String(p).split(',').map((s) => s.trim())
+  return { name: parts.length > 1 ? parts.slice(0, -1).join(', ') : parts[0], role: parts.length > 1 ? parts.at(-1) : '' }
+}
+function chipClass(p) {
+  if (!p) return ''
+  if (p.verdict === 'passed') return 'passed'
+  if (p.verdict === 'failed') return 'failed'
+  if (p.verdict === 'not judged') return 'notjudged'
+  if (String(p.state).startsWith('skipped')) return 'skipped'
+  if (p.state === 'waiting') return 'waiting'
+  if (p.state === 'running' || p.state === 'starting') return 'running'
+  return 'done'
+}
+
+// ---------------------------------------------------------------- rendering
+const ICON = { say: '💬', act: '›', bug: '🐞', ux: '⚠', feeling: '♥', phase: '▶' }
+let zoomed = null
+let renderQueued = false
+const schedule = () => { if (!renderQueued) { renderQueued = true; requestAnimationFrame(render) } }
+
+function frameSrc(x) {
+  if (mode === 'live') return frameSeq[x.id] ? withToken(`/dash/frame/${x.id}?seq=${frameSeq[x.id]}`) : null
+  return x.frameFile && replayRun ? withToken(`/dash/runs/${replayRun}/file/${x.frameFile}`) : null
+}
+/** Swaps an image only once the next frame has loaded: no flicker, no pile-up. */
+function setFrame(img, src) {
+  if (!src || img.dataset.want === src) return
+  img.dataset.want = src
+  if (img.dataset.loading) return
+  const load = () => {
+    const want = img.dataset.want
+    img.dataset.loading = '1'
+    const next = new Image()
+    next.onload = next.onerror = () => {
+      if (next.complete && next.naturalWidth) img.src = want
+      delete img.dataset.loading
+      if (img.dataset.want !== want) load()
+    }
+    next.src = want
+  }
+  load()
+}
+
+const tiles = {}
+function tile(x, s) {
+  let t = tiles[x.id]
+  if (!t) {
+    const img = h('img', { alt: '' })
+    t = tiles[x.id] = {
+      el: null, img, who: h('span', { class: 'who' }), role: h('span', { class: 'role' }),
+      state: h('span', { class: 'state' }), empty: h('div', { class: 'empty' }, 'No frame yet'),
+      last: h('div', { class: 'last' }), phase: h('span', { class: 'phase-tag' }),
+      url: h('span', { class: 'url' }), meters: h('span', { class: 'meters' }),
+    }
+    t.el = h('div', { class: 'tile', onclick: () => { zoomed = x.id; renderModal() } },
+      h('div', { class: 'tile-head' }, t.who, t.role, t.state),
+      h('div', { class: 'screen' }, t.empty, img, t.last),
+      h('div', { class: 'tile-foot' }, t.phase, t.url, t.meters))
+  }
+  const p = splitPersona(x.persona)
+  const [st, label] = status(x)
+  t.el.className = `tile s-${st}`
+  t.who.textContent = p.name
+  t.role.textContent = p.role || x.id
+  t.state.className = `state st-${st}`
+  t.state.textContent = label
+  t.phase.textContent = x.phase ? `${x.phase} · ${x.phases[x.phase]?.state ?? ''}` : '—'
+  t.url.textContent = shortUrl(x.url)
+  t.url.title = x.url
+  const dur = x.result ? x.result.durationMs : s.now - s.t0
+  t.meters.textContent = `${money(x.cost)} · ${x.turns} turns · ${clock(dur)}`
+  const lastLine = [...x.feed].reverse().find((f) => f.kind === 'act' || f.kind === 'say')
+  t.last.textContent = lastLine ? `${ICON[lastLine.kind]} ${lastLine.text}` : ''
+  t.last.hidden = !lastLine
+  const src = frameSrc(x)
+  t.empty.hidden = Boolean(src)
+  t.img.hidden = !src
+  if (src) setFrame(t.img, src)
+  return t.el
+}
+
+function feedLines(x, s, limit = 400) {
+  const lines = x.feed.slice(-limit).map((f) =>
+    h('div', { class: `line k-${f.kind}` }, h('span', { class: 't' }, clock(f.at - s.t0)),
+      h('span', { class: 'i' }, ICON[f.kind] || '·'), h('span', { class: 'x' }, f.text)))
+  return lines.length ? lines : [h('div', { class: 'none' }, 'Nothing yet.')]
+}
+/** Replaces a scroll box's lines, staying pinned to the bottom if the reader was there. */
+function fill(box, nodes) {
+  const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 40
+  box.replaceChildren(...nodes)
+  if (pinned) box.scrollTop = box.scrollHeight
+}
+
+const feedBoxes = {}
+let layout = null
+function buildLayout() {
+  const main = $('main')
+  main.replaceChildren()
+  layout = {
+    banner: h('div', { class: 'banner', hidden: true }),
+    mosaic: h('div', { class: 'mosaic' }),
+    feeds: h('div', { class: 'feeds' }),
+    tl: h('div', { class: 'scroll tl' }), tlCount: h('span', { class: 'count' }),
+    issues: h('div', { class: 'scroll issues' }), issuesCount: h('span', { class: 'count' }),
+    mails: h('div', { class: 'scroll mails' }), mailsCount: h('span', { class: 'count' }),
+  }
+  main.append(layout.banner, layout.mosaic,
+    h('aside', {},
+      h('section', { class: 'panel' }, h('h2', {}, 'Run timeline', layout.tlCount), layout.tl),
+      h('section', { class: 'panel' }, h('h2', {}, 'Bugs & frictions', layout.issuesCount), layout.issues),
+      h('section', { class: 'panel' }, h('h2', {}, 'Mail', layout.mailsCount), layout.mails)),
+    layout.feeds)
+  for (const k of Object.keys(tiles)) delete tiles[k]
+  for (const k of Object.keys(feedBoxes)) delete feedBoxes[k]
+}
+
+let state = null
+function render() {
+  renderQueued = false
+  if (mode === 'history') return
+  const list = mode === 'replay' ? events.filter((e) => e.at <= cursor) : events
+  state = reduce(list)
+  const s = state
+  if (mode === 'live' && !s.end) s.now = Date.now()
+  if (mode === 'replay') s.now = Math.min(cursor, events.at(-1)?.at ?? cursor)
+  if (!layout) buildLayout()
+  for (const el of document.querySelectorAll('.stat')) el.hidden = false
+
+  $('runName').textContent = s.run?.name ?? '…'
+  $('runDesc').textContent = s.run?.description ?? ''
+  const failed = Object.values(s.testers).some((x) => x.result?.status === 'failed' ||
+    Object.values(x.phases).some((p) => p.verdict && p.verdict !== 'passed'))
+  const pill = $('mode')
+  if (mode === 'replay') { pill.className = 'pill replay'; pill.textContent = `replay · ${replayRun}` }
+  else if (s.end) { pill.className = `pill ${failed ? 'failed' : 'done'}`; pill.textContent = failed ? 'finished · failed' : 'finished · passed' }
+  else { pill.className = 'pill live'; pill.textContent = 'live' }
+  $('elapsed').textContent = clock((s.end ? s.end.at : s.now) - s.t0)
+  $('turns').textContent = Object.values(s.testers).reduce((a, x) => a + x.turns, 0)
+  const cap = s.run?.maxBudgetUsd
+  $('spend').textContent = cap ? `${money(s.total)} / ${money(cap)}` : money(s.total)
+  const ratio = cap ? s.total / cap : 0
+  $('budgetBar').className = `bar${ratio >= 1 ? ' over' : ratio >= 0.75 ? ' warn' : ''}`
+  $('budgetBar').firstChild.style.width = `${Math.min(100, ratio * 100)}%`
+  $('stopBtn').hidden = mode !== 'live' || Boolean(s.end)
+
+  if (s.end) {
+    layout.banner.hidden = false
+    layout.banner.replaceChildren(h('b', {}, 'Run finished: '), s.end.reason || '',
+      mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm ai-testers dashboard' : '')
+  } else layout.banner.hidden = true
+
+  layout.mosaic.replaceChildren(...s.order.map((id) => tile(s.testers[id], s)))
+  layout.feeds.replaceChildren(...s.order.map((id) => {
+    const x = s.testers[id]
+    let box = feedBoxes[id]
+    if (!box) box = feedBoxes[id] = {
+      count: h('span', { class: 'count' }), scroll: h('div', { class: 'scroll feed' }),
+      title: h('span', {}),
+    }
+    box.title.textContent = `Feed · ${splitPersona(x.persona).name}`
+    box.count.textContent = x.feed.length
+    fill(box.scroll, feedLines(x, s))
+    box.panel ??= h('section', { class: 'panel' }, h('h2', {}, box.title, box.count), box.scroll)
+    return box.panel
+  }))
+
+  // Timeline: phases per tester, then what happened, in order.
+  const rows = s.order.map((id) => {
+    const x = s.testers[id]
+    return h('div', { class: 'ph-row' }, h('div', { class: 'who' }, splitPersona(x.persona).name),
+      h('div', { class: 'chips' }, (x.plan || []).map((p) => {
+        const st = x.phases[p.id]
+        const label = st ? (st.verdict || String(st.state).split(' ')[0]) : 'pending'
+        return h('span', { class: `chip ${chipClass(st)}`, title: [p.mission, ...(p.expect || []).map((e) => `✓ ${e}`)].join('\n') },
+          `${p.id} · ${label}`)
+      })))
+  })
+  const evs = s.timeline.map((e) => h('div', { class: 'ev' }, h('span', { class: 't' }, clock(e.at - s.t0)),
+    h('span', { class: e.kind === 'bus' ? 'bus' : e.kind === 'rdv' ? 'rdv' : e.kind === 'fail' ? 'fail' : '' },
+      e.kind === 'bus' ? `⚡ ${e.text}` : e.kind === 'rdv' ? `🔓 ${e.text}` : e.text)))
+  fill(layout.tl, [...rows, h('div', { style: 'height:6px' }), ...evs])
+  layout.tlCount.textContent = `${s.timeline.filter((e) => e.kind === 'bus').length} events`
+
+  layout.issuesCount.textContent = s.issues.length
+  fill(layout.issues, s.issues.length ? s.issues.map((i) => h('div', { class: 'issue' },
+    h('div', { class: 'meta' }, h('span', { class: `tag ${i.kind}` }, i.kind === 'bug' ? 'BUG' : 'UX'),
+      `${splitPersona(s.testers[i.tester]?.persona ?? i.tester).name} · ${clock(i.at - s.t0)}`),
+    i.text)) : [h('div', { class: 'none' }, 'Nothing reported yet.')])
+
+  layout.mailsCount.textContent = s.mails.length
+  fill(layout.mails, s.mails.length ? s.mails.map((m) => h('div', { class: 'mail', onclick: () => openMail(m) },
+    h('div', {}, m.subject || '(no subject)'),
+    h('div', { class: 'meta' }, `to ${splitPersona(s.testers[m.tester]?.persona ?? m.tester).name} · from ${m.from} · ${clock(m.at - s.t0)}`)))
+    : [h('div', { class: 'none' }, 'No mail yet.')])
+
+  if (zoomed) renderModal()
+  if (mode === 'replay') $('seekLabel').textContent = `${clock(s.now - s.t0)} / ${clock((events.at(-1)?.at ?? 0) - s.t0)}`
+}
+
+// ---------------------------------------------------------------- full screen and mail
+const modal = $('modal')
+let modalImg = null
+function closeModal() { zoomed = null; modalImg = null; modal.className = 'modal'; modal.replaceChildren() }
+modal.addEventListener('click', (e) => { if (e.target === modal) closeModal() })
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal() })
+function renderModal() {
+  const x = state?.testers[zoomed]
+  if (!x) return
+  if (!modal.classList.contains('open') || !modalImg) {
+    modalImg = h('img', { alt: '' })
+    modal.className = 'modal open'
+    modal.replaceChildren(
+      h('button', { class: 'btn close', onclick: closeModal }, 'Close (Esc)'),
+      h('div', { class: 'big' }, h('div', { class: 'tile-head', id: 'zHead' }), h('div', { class: 'screen' }, modalImg),
+        h('div', { class: 'url', id: 'zUrl' })),
+      h('section', { class: 'panel side' }, h('h2', {}, 'Feed'), h('div', { class: 'scroll', id: 'zFeed' })))
+  }
+  const p = splitPersona(x.persona)
+  const [st, label] = status(x)
+  $('zHead').replaceChildren(h('span', { class: 'who' }, p.name), h('span', { class: 'role' }, p.role || x.id),
+    h('span', { class: `state st-${st}` }, label))
+  $('zUrl').textContent = x.url
+  const src = frameSrc(x)
+  if (src) setFrame(modalImg, src)
+  fill($('zFeed'), feedLines(x, state))
+}
+async function openMail(m) {
+  zoomed = null
+  modalImg = null
+  const body = h('div', { class: 'mailbody' }, mode === 'live' ? 'Loading…' : 'Mail bodies are not kept after the run: only the subject.')
+  modal.className = 'modal open'
+  modal.replaceChildren(h('button', { class: 'btn close', onclick: closeModal }, 'Close (Esc)'),
+    h('section', { class: 'panel', style: 'flex:1;max-width:900px;margin:0 auto' },
+      h('h2', {}, m.subject || '(no subject)'), h('div', { class: 'mailbody muted' }, `From ${m.from} · to ${m.tester} · ${m.date}`), body))
+  if (mode !== 'live') return
+  const res = await api(`/dash/mail/${m.tester}/${encodeURIComponent(m.id)}`)
+  const mail = res.ok ? await res.json() : null
+  body.textContent = mail ? mail.text || '(HTML only)' : 'Could not read this mail.'
+}
+
+// ---------------------------------------------------------------- modes
+let source = null
+function startLive() {
+  mode = 'live'; events = []; replayRun = null; layout = null
+  $('scrubber').hidden = true
+  source = new EventSource(withToken('/dash/stream'))
+  source.onmessage = (m) => {
+    const e = JSON.parse(m.data)
+    if (e.type === 'frame') frameSeq[e.tester] = e.seq
+    if (e.type !== 'frame' || e.file || e.url) events.push(e)
+    if (e.type === 'end') source.close()
+    schedule()
+  }
+  source.onerror = () => { if (state?.end) source.close() }
+}
+setInterval(() => { if (mode === 'live' && !state?.end) schedule() }, 1000)
+
+let playing = null
+async function startReplay(id) {
+  source?.close()
+  mode = 'replay'; replayRun = id; layout = null
+  const res = await api(`/dash/runs/${encodeURIComponent(id)}/events`)
+  events = res.ok ? await res.json() : []
+  cursor = events.at(-1)?.at ?? 0
+  $('scrubber').hidden = false
+  $('seek').value = 1000
+  render()
+}
+const t0 = () => events[0]?.at ?? 0
+const tEnd = () => events.at(-1)?.at ?? 0
+$('seek').addEventListener('input', (e) => {
+  cursor = t0() + (tEnd() - t0()) * (Number(e.target.value) / 1000); schedule()
+})
+$('playBtn').addEventListener('click', () => {
+  if (playing) { clearInterval(playing); playing = null; $('playBtn').textContent = '▶ Play'; return }
+  if (cursor >= tEnd()) cursor = t0()
+  $('playBtn').textContent = '❚❚ Pause'
+  playing = setInterval(() => {
+    cursor += 200 * Number($('speed').value)
+    if (cursor >= tEnd()) { cursor = tEnd(); clearInterval(playing); playing = null; $('playBtn').textContent = '▶ Play' }
+    $('seek').value = Math.round(((cursor - t0()) / Math.max(1, tEnd() - t0())) * 1000)
+    schedule()
+  }, 200)
+})
+
+async function showHistory() {
+  mode = 'history'; layout = null
+  if (playing) { clearInterval(playing); playing = null }
+  $('scrubber').hidden = true
+  $('stopBtn').hidden = true
+  const res = await api('/dash/runs')
+  const { live, runs } = res.ok ? await res.json() : { runs: [] }
+  $('runName').textContent = 'History'
+  $('runDesc').textContent = `${runs.length} runs in runs/`
+  $('mode').className = 'pill'; $('mode').textContent = 'history'
+  for (const el of document.querySelectorAll('.stat')) el.hidden = true
+  const rows = runs.map((r) => h('tr', { class: r.live || r.replay || r.finished ? 'click' : '',
+      onclick: () => { location.hash = r.live ? '' : `run=${r.id}`; route() } },
+    h('td', { class: 'mono' }, r.id), h('td', {}, r.scenario),
+    h('td', {}, r.live ? h('span', { class: 'pill live' }, 'live') : r.finished
+      ? h('span', { class: `pill ${r.failed ? 'failed' : 'done'}` }, r.failed ? 'failed' : 'passed') : h('span', { class: 'pill' }, 'unfinished')),
+    h('td', { class: 'mono' }, money(r.costUsd)), h('td', { class: 'muted' }, r.reason || ''),
+    h('td', { class: 'muted' }, r.replay ? 'timeline + frames' : r.finished ? 'timeline only' : '')))
+  $('main').replaceChildren(h('section', { class: 'panel history' }, h('h2', {}, 'Runs'),
+    runs.length ? h('table', { class: 'runs' }, h('thead', {}, h('tr', {}, ['Run', 'Scenario', 'Result', 'Cost', 'End', 'Replay'].map((c) => h('th', {}, c)))),
+      h('tbody', {}, rows)) : h('div', { class: 'none' }, 'No run yet.')))
+  return live
+}
+
+$('historyBtn').addEventListener('click', () => { location.hash = 'history'; route() })
+$('stopBtn').addEventListener('click', async () => {
+  const b = $('stopBtn')
+  if (!b.classList.contains('armed')) {
+    b.classList.add('armed'); b.textContent = 'Click again to stop'
+    setTimeout(() => { b.classList.remove('armed'); b.textContent = 'Stop run' }, 4000)
+    return
+  }
+  b.disabled = true; b.textContent = 'Stopping…'
+  await api('/dash/stop', { method: 'POST' }).catch(() => {})
+})
+
+async function route() {
+  const hash = new URLSearchParams(location.hash.slice(1))
+  if (hash.get('run')) return startReplay(hash.get('run'))
+  if (location.hash === '#history') return showHistory()
+  const res = await api('/dash/runs')
+  const info = res.ok ? await res.json() : {}
+  if (info.live) { if (mode !== 'live' || !source || source.readyState === 2) startLive(); else { layout = null; render() } }
+  else showHistory()
+}
+window.addEventListener('hashchange', route)
+route()
+</script>
+</body>
+</html>

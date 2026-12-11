@@ -1,16 +1,26 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
 import { stringify } from 'yaml'
 import { appServices, buildCompose, IMAGE, secretsVar, tokenVar } from './compose.ts'
+import { handleDashboard, isDashboardPath } from './dashboard/server.ts'
 import { runFailed, type TesterResult } from './orchestrator/summary.ts'
 import { loadScenario, type Step, testerConfig, withoutSecrets } from './scenario.ts'
 import { runSteps, stepEnv } from './steps.ts'
 
-const USAGE = `Usage: pnpm ai-testers run <scenario.yaml> [--keep]
+const USAGE = `Usage: pnpm ai-testers run <scenario.yaml> [options]
+       pnpm ai-testers dashboard [--port <n>]
 
-  --keep   leave the containers running after the run (docker compose down to stop them)`
+run options:
+  --keep                  leave the containers running after the run (docker compose down to stop them)
+  --dashboard-port <n>    serve the live dashboard on 127.0.0.1:<n> (default: a free port)
+  --no-dashboard          do not stream the browsers to the dashboard
+
+dashboard: open the history of past runs (runs/) without starting a run.`
 
 const repoRoot = resolve(import.meta.dirname, '..')
 
@@ -27,7 +37,16 @@ function run(cmd: string, args: string[], stdio: 'inherit' | 'ignore' = 'ignore'
   })
 }
 
-async function main(file: string, keep: boolean): Promise<number> {
+type RunOptions = { keep: boolean; dashboard: boolean; dashboardPort?: number }
+
+/** "# Claire, 42, customer" → "Claire, 42, customer": the dashboard's tile title. */
+const personaTitle = (persona: string) =>
+  readFileSync(join(persona, 'persona.md'), 'utf8')
+    .match(/^#\s+(.+)$/m)?.[1]
+    ?.trim()
+
+async function main(file: string, opts: RunOptions): Promise<number> {
+  const { keep } = opts
   const envFile = join(repoRoot, '.env')
   if (existsSync(envFile)) process.loadEnvFile(envFile)
   // One credential, held by the orchestrator only. The API key is the supported mode; a
@@ -52,6 +71,12 @@ async function main(file: string, keep: boolean): Promise<number> {
   mkdirSync(runDir, { recursive: true })
   // On disk: the scenario without credential values. Values go through the environment only.
   writeFileSync(join(runDir, 'scenario.json'), JSON.stringify(withoutSecrets(scenario), null, 2))
+  writeFileSync(
+    join(runDir, 'personas.json'),
+    JSON.stringify(
+      Object.fromEntries(scenario.testers.map((t) => [t.id, personaTitle(t.persona) ?? t.id])),
+    ),
+  )
   for (const t of scenario.testers) {
     mkdirSync(join(runDir, t.id), { recursive: true })
     mkdirSync(join(t.persona, 'memory'), { recursive: true })
@@ -76,7 +101,13 @@ async function main(file: string, keep: boolean): Promise<number> {
   // Containers run as the host user, so they can write the bind-mounted folders on Linux too.
   const user =
     process.getuid && process.getgid ? `${process.getuid()}:${process.getgid()}` : undefined
-  const composeDoc = buildCompose(scenario, runDir, project, { app, credential, user }) as {
+  const composeDoc = buildCompose(scenario, runDir, project, {
+    app,
+    credential,
+    user,
+    dashboardPort: opts.dashboardPort,
+    screencast: opts.dashboard,
+  }) as {
     services: Record<string, unknown>
   }
   writeFileSync(composeFile, stringify(composeDoc))
@@ -140,6 +171,7 @@ async function main(file: string, keep: boolean): Promise<number> {
     if (scenario.live)
       for (const t of scenario.testers)
         console.log(`  ${t.id} live: http://${port(`tester-${t.id}`, 6080)}/vnc.html`)
+    console.log(`  Dashboard: http://${port('orchestrator', 4000)}/?token=${adminToken}`)
 
     const logs = spawn('docker', compose('logs', '-f', '--no-log-prefix', 'orchestrator'), {
       stdio: 'inherit',
@@ -204,12 +236,80 @@ async function main(file: string, keep: boolean): Promise<number> {
   return runFailed(all) || all.length < scenario.testers.length ? 1 : 0
 }
 
-const [command, file, ...flags] = process.argv.slice(2)
-if (command !== 'run' || !file) {
-  console.log(USAGE)
-  process.exit(command ? 1 : 0)
+/** The history of past runs, served on this machine (127.0.0.1) with a fresh token. */
+function history(port: number): Promise<number> {
+  const token = randomBytes(24).toString('base64url')
+  const ctx = { token, runsDir: join(repoRoot, 'runs') }
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    if (!isDashboardPath(url.pathname)) {
+      res.writeHead(404).end()
+      return
+    }
+    handleDashboard(req, res, url, ctx).catch((error: unknown) => {
+      if (!res.headersSent) res.writeHead(500)
+      res.end(String(error))
+    })
+  })
+  return new Promise((done) => {
+    server.on('error', (error) => {
+      console.error(`✖ ${error.message}`)
+      done(1)
+    })
+    server.listen(port, '127.0.0.1', () => {
+      const { port: actual } = server.address() as AddressInfo
+      console.log(`Dashboard (history): http://127.0.0.1:${actual}/?token=${token}`)
+      console.log('Ctrl-C to stop.')
+    })
+  })
 }
-main(file, flags.includes('--keep')).then(
+
+function usage(code: number): never {
+  console.log(USAGE)
+  process.exit(code)
+}
+
+const parsed = (() => {
+  try {
+    return parseArgs({
+      allowPositionals: true,
+      options: {
+        keep: { type: 'boolean', default: false },
+        dashboard: { type: 'boolean', default: true },
+        'dashboard-port': { type: 'string' },
+        port: { type: 'string' },
+      },
+      allowNegative: true,
+      // Unknown flags were always ignored: scripts that pass extra ones keep working.
+      strict: false,
+    })
+  } catch (error) {
+    console.error(`✖ ${error instanceof Error ? error.message : String(error)}\n\n${USAGE}`)
+    process.exit(1)
+  }
+})()
+const [command, file] = parsed.positionals
+const str = (v: unknown) => (typeof v === 'string' ? v : undefined)
+const portOption = (v: string | undefined) => {
+  if (v === undefined) return undefined
+  const n = Number(v)
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    console.error(`✖ Invalid port: ${v}`)
+    process.exit(1)
+  }
+  return n
+}
+const done =
+  command === 'dashboard'
+    ? history(portOption(str(parsed.values.port)) ?? 0)
+    : command === 'run' && file
+      ? main(file, {
+          keep: parsed.values.keep === true,
+          dashboard: parsed.values.dashboard !== false,
+          dashboardPort: portOption(str(parsed.values['dashboard-port'])),
+        })
+      : usage(command ? 1 : 0)
+done.then(
   (code) => process.exit(code),
   (error: unknown) => {
     console.error(`✖ ${error instanceof Error ? error.message : String(error)}`)

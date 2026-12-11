@@ -77,6 +77,7 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
       PORT: String(port),
       RELAY_PORT: String(relayPort),
       AIT_TOKENS: JSON.stringify(tokens),
+      RUNS_DIR: tmpdir(),
       AIT_ADMIN_TOKEN: 'token-admin',
       AIT_MAILPIT_AUTH: 'ait:pw',
       MAILPIT_URL: `http://localhost:${(mailpit.address() as AddressInfo).port}`,
@@ -121,6 +122,48 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
     const phase = { phase: 'process', state: 'running' }
     assert.equal((await call('/testers/b/phase', 'token-a', phase)).status, 403)
     assert.equal((await call('/testers/a/exited', 'token-a', {})).status, 403)
+  })
+
+  await t.test('the dashboard needs the admin token and relays browser frames', async () => {
+    const get = (path: string, token?: string) =>
+      fetch(`http://localhost:${port}${path}`, {
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+      })
+    assert.equal((await get('/')).status, 401)
+    assert.equal((await get('/?token=token-a')).status, 401)
+    assert.equal((await get('/dash/runs', 'token-a')).status, 401)
+    const page = await get('/?token=token-admin')
+    assert.equal(page.status, 200)
+    assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'none'/)
+    assert.match(await page.text(), /control room/)
+
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 0xff, 0xd9])
+    const frame = { url: 'http://shop:3000/cart?token=abc', data: jpeg.toString('base64') }
+    assert.equal((await call('/testers/a/frame', 'token-b', frame)).status, 403)
+    assert.equal((await call('/testers/a/frame', 'token-a', frame)).status, 200)
+    assert.equal((await get('/dash/frame/a', 'token-a')).status, 401)
+    const relayed = await get('/dash/frame/a?token=token-admin')
+    assert.equal(relayed.headers.get('content-type'), 'image/jpeg')
+    assert.deepEqual(Buffer.from(await relayed.arrayBuffer()), jpeg)
+
+    assert.equal(
+      (await call('/testers/a/feed', 'token-a', { kind: 'act', text: 'Click' })).status,
+      200,
+    )
+    assert.equal((await call('/testers/a/feed', 'token-a', { kind: 'x', text: 'y' })).status, 400)
+    // The replay keeps the saved frame and the feed.
+    const saved = readFileSync(join(runDir, 'live.jsonl'), 'utf8').split('\n').filter(Boolean)
+    const events = saved.map((l) => JSON.parse(l) as { type: string; file?: string })
+    const file = events.find((e) => e.type === 'frame')?.file ?? ''
+    assert.deepEqual(readFileSync(join(runDir, file)), jpeg)
+    assert.ok(!saved.join('').includes('token=abc'))
+    assert.ok(events.some((e) => e.type === 'feed'))
+    // Stopping needs the header: a cross-site form post with ?token= is refused.
+    assert.equal(
+      (await fetch(`http://localhost:${port}/dash/stop?token=token-admin`, { method: 'POST' }))
+        .status,
+      404,
+    )
   })
 
   await t.test(

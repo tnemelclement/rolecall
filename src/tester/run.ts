@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
@@ -14,6 +15,7 @@ import { type PhaseResult, phaseVerdict, type TesterResult } from '../orchestrat
 import { type Phase, type TesterConfig, testerEmail } from '../scenario.ts'
 import { OrchestratorClient } from './bus-client.ts'
 import { exportTimeline, type TimelineEntry } from './export.ts'
+import { describeAction, type FeedEntry, feedText } from './feed.ts'
 import { BLOCKED_BROWSER_TOOLS, isToolAllowed, secretsDotenv } from './policy.ts'
 import { phasePrompt, reportPrompt, systemPrompt } from './prompt.ts'
 import { type ExpectationResult, type Observation, testerTools } from './tools.ts'
@@ -39,6 +41,8 @@ const uploadsDir = join(outDir, 'uploads')
 const transcriptFile = join(outDir, 'transcript.jsonl')
 const secretsFile = '/tmp/ai-testers-secrets.env'
 const playwrightConfig = '/tmp/ai-testers-playwright.json'
+const framesDir = '/tmp/ai-testers-frames'
+const screencast = process.env.AIT_SCREENCAST !== '0'
 
 const startedAt = Date.now()
 const elapsed = () => Date.now() - startedAt
@@ -88,6 +92,51 @@ async function phaseState(payload: Record<string, unknown>): Promise<PhaseReply>
     .catch((error: unknown): PhaseReply => ({ ok: true, error: String(error) }))
   if (reply.stop) stop('capped', reply.stop)
   return reply
+}
+
+// --- Dashboard: the feed, the latest browser frame and the spend so far, best effort.
+let secretValues: string[] = []
+function feed(entry: FeedEntry): void {
+  orchestrator
+    .call(`/testers/${testerId}/feed`, {
+      kind: entry.kind,
+      text: feedText(entry.text, secretValues),
+    })
+    .catch(() => {})
+}
+
+/** Relays the frame screencast.ts wrote, when it changed. */
+function relayFrames(): NodeJS.Timeout {
+  const file = join(framesDir, 'frame.json')
+  let last = 0
+  let busy = false
+  return setInterval(() => {
+    if (busy || !existsSync(file)) return
+    let frame: { url: string; data: string }
+    try {
+      const mtime = statSync(file).mtimeMs
+      if (mtime === last) return
+      last = mtime
+      frame = JSON.parse(readFileSync(file, 'utf8'))
+    } catch {
+      return
+    }
+    busy = true
+    orchestrator
+      .call(`/testers/${testerId}/frame`, { url: frame.url, data: frame.data })
+      .catch(() => {})
+      .finally(() => {
+        busy = false
+      })
+  }, 300)
+}
+
+function reportCost(): void {
+  // The orchestrator adds up all testers against the run budget.
+  orchestrator
+    .call<{ stop?: string }>(`/testers/${testerId}/cost`, { costUsd, turns })
+    .then((r) => r.stop && stop('capped', r.stop))
+    .catch(() => {})
 }
 
 const canUseTool: CanUseTool = async (name, input) =>
@@ -190,6 +239,7 @@ async function main(): Promise<void> {
       }),
     )
   const secrets = JSON.parse(process.env.TESTER_SECRETS || '{}') as Record<string, string>
+  secretValues = Object.values(secrets)
   writeFileSync(secretsFile, secretsDotenv(secrets), { mode: 0o600 })
 
   const mailbox = orchestrator.mailbox(testerEmail(c.tester))
@@ -229,7 +279,10 @@ async function main(): Promise<void> {
       ? [`--proxy-server=${c.proxy.server}`, `--proxy-bypass=${c.proxy.bypass.join(',')}`]
       : []),
     ...(c.live ? [] : ['--headless']),
+    // The dashboard's live view: a CDP screencast, headless or not, inside the same filters.
+    ...(screencast ? [`--init-page=${join(import.meta.dirname, 'screencast.ts')}`] : []),
   ]
+  if (screencast) browserEnv.AIT_FRAMES_DIR = framesDir
   const q = query({
     prompt: conversation(c),
     options: {
@@ -256,12 +309,27 @@ async function main(): Promise<void> {
           expectations: () => current?.phase.expect ?? [],
           onExpectations: (results) => current?.results.push(...results),
           observations,
+          onObservation: (o) => feed({ kind: o.kind, text: o.text }),
           startedAt,
         }),
       },
     },
   })
   interrupt = () => q.interrupt()
+  const frames = screencast ? relayFrames() : undefined
+  // Spend between phases, for the dashboard and the run budget. shortcut: experimental SDK
+  // call, guarded; without it the cost only moves at each phase end (result message).
+  let lastUsage = 0
+  const liveCost = () => {
+    if (Date.now() - lastUsage < 10_000) return
+    lastUsage = Date.now()
+    q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true })
+      .then((u) => {
+        costUsd = Math.max(costUsd, u.session.total_cost_usd)
+        reportCost()
+      })
+      .catch(() => {})
+  }
   const deadline = setTimeout(
     () => stop('capped', `duration cap of ${c.limits.maxMinutes} min reached`),
     c.limits.maxMinutes * 60_000,
@@ -276,10 +344,17 @@ async function main(): Promise<void> {
           if (block.type === 'text' && block.text.trim()) {
             lastText = block.text
             timeline.push({ t: elapsed(), kind: 'say', text: block.text })
+            if (reportFrom === undefined) feed({ kind: 'say', text: block.text })
           }
-          if (block.type === 'tool_use')
+          if (block.type === 'tool_use') {
             timeline.push({ t: elapsed(), kind: 'tool', tool: block.name, input: block.input })
+            feed({
+              kind: 'act',
+              text: describeAction(block.name, (block.input ?? {}) as Record<string, unknown>),
+            })
+          }
         }
+        liveCost()
         // The report gets a few turns of its own after a turn cap.
         const cap = reportFrom === undefined ? c.limits.maxTurns : reportFrom + 8
         if (turns >= cap && (status === 'completed' || reportFrom !== undefined)) {
@@ -292,11 +367,7 @@ async function main(): Promise<void> {
       }
       if (msg.type === 'result') {
         costUsd = msg.total_cost_usd
-        // The orchestrator adds up all testers against the run budget.
-        orchestrator
-          .call<{ stop?: string }>(`/testers/${testerId}/cost`, { costUsd })
-          .then((r) => r.stop && stop('capped', r.stop))
-          .catch(() => {})
+        reportCost()
         if (msg.subtype === 'success' && !msg.is_error) lastText = msg.result || lastText
         else if (status === 'completed') {
           failure = msg.subtype === 'success' ? msg.result : msg.subtype
@@ -315,6 +386,7 @@ async function main(): Promise<void> {
     }
   } finally {
     clearTimeout(deadline)
+    clearInterval(frames)
   }
 }
 

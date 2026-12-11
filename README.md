@@ -92,13 +92,14 @@ when it is set, it is used instead of the key. Do not use a subscription token f
 client, CI or anything you distribute: use an API key.
 
 The first run builds the tester image (Chromium included, about 2 minutes). The CLI prints the
-Mailpit URL and its per-run password so you can read the emails while the testers work, streams
-the orchestrator's log, then prints the summary. Results land in `runs/<date>/`:
+Mailpit URL and its per-run password so you can read the emails while the testers work, the
+[dashboard](#watching-a-run) URL, streams the orchestrator's log, then prints the summary. Results land in `runs/<date>/`:
 
 ```
 runs/2026-12-11T15-30-00/
   summary.md                 the whole run: result, testers, expected results, events, bugs, UX frictions
   run.json                   the same, machine-readable
+  live.jsonl                 the dashboard's events, for the replay
   claire/
     report.md                steps, bugs, UX frictions, persona quotes, observation log
     screenshots/             screenshots the tester took
@@ -106,6 +107,7 @@ runs/2026-12-11T15-30-00/
     transcript.jsonl         every agent message, timestamped
     timeline/                session.json + transcript.json: actions, thoughts and screenshots on one timeline
     tester.json              what the tester container received (no credential values)
+    frames/                  one browser frame every 2 s or so, for the replay
   marc/ ...
 ```
 
@@ -114,6 +116,73 @@ containers running after the run (the CLI prints the `docker compose down` comma
 them); the orchestrator container then still holds your API key. Ctrl-C stops and removes the
 containers. The CLI exits with code 1 when a tester failed, a tester did not finish, or a phase
 missed one of its expected results.
+
+## Watching a run
+
+Every run serves a dashboard, a control room for the run. The CLI prints its URL when the
+testers start:
+
+```
+  Dashboard: http://127.0.0.1:49321/?token=…
+```
+
+Open it in your browser. It shows, live, with no reload:
+
+- **one tile per tester**: its browser (a few frames per second), the persona's name and role,
+  the phase in progress, the page's URL (without its query string) and its state: acting,
+  waiting for an event, finished, capped or crashed. Click a tile to see it full screen next
+  to the tester's feed;
+- **each tester's feed**: what it thinks and does, one short line per action ("Click “Order”",
+  "Wait for the email “confirmation”");
+- **the run timeline**: phases with their verdict (passed, failed, not judged), the events
+  emitted, what each waiting phase waits for and when it is unblocked;
+- **bugs and UX frictions** as testers record them, and **the mail** each tester receives
+  (click one to read it);
+- **spend**: per tester and in total against `run.maxBudgetUsd`, turns and elapsed time;
+- **Stop run**, which ends the run cleanly: summary written, teardown run, `docker compose
+  down`. It asks for a second click.
+
+| Live mosaic                            | Full screen and feed                             | Run timeline, bugs and mail                |
+| -------------------------------------- | ------------------------------------------------ | ------------------------------------------ |
+| ![Mosaic](docs/dashboard/1-mosaic.jpg) | ![Full screen](docs/dashboard/2-full-screen.jpg) | ![Timeline](docs/dashboard/3-timeline.jpg) |
+
+**History.** The _History_ button lists the runs in `runs/`. Open a finished run to replay
+it: its timeline, feeds, bugs and saved browser frames, with a scrubber and a play button.
+Mail bodies are not kept, only their subjects. To browse the history without starting a run:
+
+```sh
+pnpm ai-testers dashboard             # prints http://127.0.0.1:<port>/?token=…
+pnpm ai-testers dashboard --port 4747
+```
+
+**Options.** `--dashboard-port <n>` serves the run's dashboard on a fixed port (default: a
+free port, so two runs never collide). `--no-dashboard` stops streaming the browsers; the rest
+of the dashboard still works.
+
+**How it works and what it guards.**
+
+- The orchestrator serves the page, on the port the CLI already uses, published on
+  `127.0.0.1` only. Every request needs the run's admin token (in the URL for the page and its
+  event stream). Tester tokens are refused. Stopping needs the token in a header, so a page you
+  visit cannot stop your run with a form.
+- Browser frames come from a CDP screencast (`Page.startScreencast`), started by a Playwright
+  MCP `--init-page` hook inside the tester. It works headless, without `live: true`, and
+  changes nothing in the browser's or the network's filtering. The tester relays the latest
+  frame to the orchestrator, which keeps it in memory and pushes the page an update.
+- The feed is built from the agent's messages. It never shows a typed value (a login code, an
+  email, a password), nor a URL's query string, and any credential value that slips through
+  is replaced by `<secret>`, as in `scenario.json`. The agent itself only knows credential
+  names (Playwright MCP fills in the values).
+- Agent text is untrusted (it quotes the pages it reads): the page writes it as text only,
+  under a strict Content-Security-Policy.
+- noVNC (`live: true`) is still there if you want to take control of a browser; you do not
+  need it to watch.
+
+**Why a static page.** One HTML file (`src/dashboard/index.html`, plain JavaScript, no
+framework), served as is, with server-sent events for updates. No build step and no new
+dependency, like the rest of the repository: the image copies `src/` and the page is there.
+A Vite front would add a toolchain and a build to keep in sync with the image for a single
+screen.
 
 ## Writing a scenario
 
@@ -148,7 +217,7 @@ run: # the whole run (optional)
   teardown: # after the run, even a failed one
     - command: ./scripts/clean-test-db.sh
 
-live: false # true: watch each browser over noVNC (see Limits)
+live: false # true: noVNC per tester, to take control of a browser (see Limits); not needed to watch
 
 testers:
   - id: claire
@@ -417,6 +486,11 @@ a 15-minute session.
   emails. Never point it at production.
 - **It does not replace end-to-end tests.** E2E tests check that known paths work, fast and
   every time; AI testers explore and report how it feels. Use both.
+- **Dashboard**: the spend shown between two phases relies on an experimental Agent SDK call;
+  if it goes away, the figure only moves at the end of each phase. The screencast only sends a
+  frame when the page changes, and the replay keeps one frame every 2 seconds at most (about
+  50 KB each). The agent's own words are shown as they are: if it writes a code it read in an
+  email, the feed shows it.
 - **Live mode** (`live: true`) publishes a noVNC port per tester (on 127.0.0.1, no password),
   which puts the tester on the egress network: the browser filter still applies but the network
   one does not. The CLI warns when it is on.
@@ -443,12 +517,13 @@ Node 24 runs the TypeScript sources directly (type stripping), so there is no bu
 Layout:
 
 ```
-src/cli.ts                    pnpm ai-testers run <scenario.yaml>
+src/cli.ts                    pnpm ai-testers run <scenario.yaml> | dashboard
 src/scenario.ts               scenario format (Zod) and loading
 src/compose.ts                generates the run's compose file
 src/steps.ts                  setup and teardown steps (run by the CLI)
 src/egress.ts                 egress proxy (https tunnels to listed hosts)
-src/orchestrator/             event bus, HTTP API, API relay, summary
+src/orchestrator/             event bus, HTTP API, API relay, summary, dashboard events
+src/dashboard/                the dashboard page and its routes
 src/tester/                   agent runner, prompts, tools, Mailpit client, exports
 examples/demo-shop/           demo app, personas and scenario
 ```

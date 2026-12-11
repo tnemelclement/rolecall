@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { parse } from 'yaml'
 import { egressHosts, externalOrigins, type ResolvedScenario } from './scenario.ts'
 
@@ -93,6 +93,10 @@ export function buildCompose(
     app?: Record<string, Service>
     credential?: 'apiKey' | 'oauthToken'
     user?: string
+    /** Host port of the dashboard (127.0.0.1); a random free one when unset. */
+    dashboardPort?: number
+    /** Stream each browser to the dashboard (CDP screencast). Default on. */
+    screencast?: boolean
   } = {},
 ): Record<string, unknown> {
   const app = opts.app ?? (scenario.target.compose ? appServices(scenario.target.compose) : {})
@@ -129,11 +133,14 @@ export function buildCompose(
         AIT_TOKENS: composeVar('AIT_TOKENS'),
         AIT_ADMIN_TOKEN: composeVar('AIT_ADMIN_TOKEN'),
         AIT_MAILPIT_AUTH: composeVar('AIT_MAILPIT_AUTH'),
+        AIT_RUN_ID: basename(runDir),
       },
-      volumes: [`${runDir}:/run-out`],
+      // The other runs, read-only: the dashboard's history.
+      volumes: [`${runDir}:/run-out`, `${dirname(runDir)}:/runs:ro`],
       networks: SHARED_NETWORKS,
-      // The CLI reaches the bus here (admin token) to run phase setup and teardown.
-      ports: [localOnly('4000')],
+      // The CLI reaches the bus here (admin token) to run phase setup and teardown; the
+      // dashboard is served on the same port.
+      ports: [localOnly(opts.dashboardPort ? `${opts.dashboardPort}:4000` : '4000')],
       ...(opts.user ? { user: opts.user } : {}),
       healthcheck: {
         test: [
@@ -165,6 +172,7 @@ export function buildCompose(
       environment: {
         TESTER_ID: t.id,
         LIVE: scenario.live ? '1' : '0',
+        AIT_SCREENCAST: opts.screencast === false ? '0' : '1',
         HOME: '/tmp',
         ANTHROPIC_BASE_URL: 'http://orchestrator:4002',
         // The tester's bus token, interpolated by docker compose from the CLI's environment.

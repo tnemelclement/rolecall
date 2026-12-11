@@ -1,11 +1,13 @@
 import { timingSafeEqual } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { handleDashboard, isDashboardPath } from '../dashboard/server.ts'
 import { type ResolvedScenario, testerEmail } from '../scenario.ts'
 import { Mailbox } from '../tester/mail.ts'
 import { type Credential, startAuthRelay } from './auth-relay.ts'
 import { Bus, type WantedEvent } from './bus.ts'
+import { Live } from './live.ts'
 import { type TesterResult, writeSummary } from './summary.ts'
 
 /**
@@ -23,15 +25,20 @@ import { type TesterResult, writeSummary } from './summary.ts'
  *   tester  POST /testers/:id/phase      { phase, state, ... }   progress; runs setup / teardown
  *   tester  POST /testers/:id/cost       { costUsd }             spend so far (run budget)
  *   tester  POST /testers/:id/done       TesterResult            tester finished
+ *   tester  POST /testers/:id/feed       { kind, text }          dashboard: thought, action, note
+ *   tester  POST /testers/:id/frame      { url, data }           dashboard: browser frame (JPEG)
  *   admin   POST /testers/:id/exited                             container stopped
  *   admin   GET  /hooks/next | POST /hooks/:id                   the CLI runs setup / teardown
  *
+ * The dashboard (admin token only) is served on the same port: see src/dashboard/server.ts.
  * Port 4002 is the authenticating relay to the Anthropic API (see auth-relay.ts).
  */
 
 /** Node's fetch gives up after 300 s without response headers: answer well before that. */
 export const LONG_POLL_MS = 25_000
 const MAX_BODY = 64 * 1024
+/** A frame is a base64 JPEG of 960x600 at most. */
+const MAX_FRAME_BODY = 1024 * 1024
 
 const runDir = process.env.RUN_DIR ?? '/run-out'
 const port = Number(process.env.PORT ?? 4000)
@@ -49,6 +56,59 @@ const results = new Map<string, TesterResult>()
 const spent = new Map<string, number>()
 const mailpitUrl = process.env.MAILPIT_URL ?? 'http://mailpit:8025'
 const mailpitAuth = process.env.AIT_MAILPIT_AUTH ?? ''
+const mailboxOf = (t: ResolvedScenario['testers'][number]) =>
+  new Mailbox(mailpitUrl, testerEmail(t), mailpitAuth)
+
+// --- Dashboard: live events for the page, also written to live.jsonl for the replay.
+const live = new Live(runDir, startedAt.getTime())
+const personas = (() => {
+  const file = join(runDir, 'personas.json')
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {}
+})()
+live.push('run', {
+  runId: process.env.AIT_RUN_ID ?? basename(runDir),
+  startedAt: startedAt.getTime(),
+  scenario: {
+    name: scenario.name,
+    description: scenario.description,
+    model: scenario.model,
+    maxBudgetUsd: scenario.run.maxBudgetUsd,
+    testers: scenario.testers.map((t) => ({
+      id: t.id,
+      persona: personas[t.id] ?? t.id,
+      email: testerEmail(t),
+      maxBudgetUsd: t.limits.maxBudgetUsd ?? scenario.limits.maxBudgetUsd,
+      phases: t.phases.map((p) => ({
+        id: p.id,
+        mission: p.mission,
+        waitFor: p.waitFor,
+        emits: p.emits,
+        expect: p.expect,
+      })),
+    })),
+  },
+})
+// Each tester's inbox, polled for the dashboard (Mailpit itself stays locked).
+const seenMail = new Set<string>()
+setInterval(() => {
+  for (const t of scenario.testers)
+    mailboxOf(t)
+      .list(20)
+      .then((list) => {
+        for (const m of list.toReversed()) {
+          if (seenMail.has(`${t.id}:${m.id}`)) continue
+          seenMail.add(`${t.id}:${m.id}`)
+          live.push('mail', {
+            tester: t.id,
+            id: m.id,
+            from: m.from,
+            subject: m.subject,
+            date: m.date,
+          })
+        }
+      })
+      .catch(() => {})
+}, 4000).unref()
 
 const tokens = Object.entries(JSON.parse(process.env.AIT_TOKENS || '{}') as Record<string, string>)
 const adminToken = process.env.AIT_ADMIN_TOKEN ?? ''
@@ -119,13 +179,13 @@ function nextHook(): Promise<Hook | null> {
 const phaseLog: { tester: string; phase: string; state: string; note?: string; at: string }[] = []
 
 /** JSON only (a cross-origin `text/plain` form post from a page is refused), 64 KB max. */
-async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function body(req: IncomingMessage, max = MAX_BODY): Promise<Record<string, unknown>> {
   if (!req.headers['content-type']?.startsWith('application/json'))
     throw new HttpError(415, 'content-type must be application/json')
   let raw = ''
   for await (const chunk of req) {
     raw += chunk
-    if (raw.length > MAX_BODY) throw new HttpError(413, 'body too large')
+    if (raw.length > max) throw new HttpError(413, 'body too large')
   }
   return raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
 }
@@ -150,11 +210,14 @@ function bearer(req: IncomingMessage): string | undefined {
 function recordResult(id: string, result: TesterResult): void {
   results.set(id, result)
   bus.finish(id)
+  live.push('done', { tester: id, result })
   console.log(`[orchestrator] tester ${id} done: ${result.status}`)
   if (scenario.testers.every((t) => results.has(t.id))) finishRun('all testers done')
 }
 
 function finishRun(reason: string): void {
+  live.push('end', { reason })
+  live.close()
   writeSummary({ runDir, scenario, startedAt, results, events: bus.events, phaseLog, reason })
   console.log(`[orchestrator] run finished (${reason}), summary written`)
   process.exit(0)
@@ -164,6 +227,24 @@ const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', 'http://orchestrator')
     if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true })
+    if (isDashboardPath(url.pathname))
+      return await handleDashboard(req, res, url, {
+        token: adminToken,
+        runsDir: process.env.RUNS_DIR ?? '/runs',
+        live: {
+          runId: process.env.AIT_RUN_ID ?? basename(runDir),
+          live,
+          readMail: (tester, id) => {
+            const t = scenario.testers.find((x) => x.id === tester)
+            if (!t) throw new HttpError(404, 'unknown tester')
+            return mailboxOf(t).read(id)
+          },
+          stop: () => {
+            console.log('[orchestrator] stop requested from the dashboard')
+            setTimeout(() => finishRun('stopped from the dashboard'), 200)
+          },
+        },
+      })
     const caller = bearer(req)
     if (!caller) return send(res, 401, { error: 'missing or unknown token' })
     const admin = caller === 'admin'
@@ -194,7 +275,9 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { ok: true })
     }
 
-    const testerRoute = url.pathname.match(/^\/testers\/([a-z0-9-]+)\/(phase|cost|done|exited)$/)
+    const testerRoute = url.pathname.match(
+      /^\/testers\/([a-z0-9-]+)\/(phase|cost|done|exited|feed|frame)$/,
+    )
     if (req.method === 'POST' && testerRoute) {
       const [, id = '', action] = testerRoute
       if (!scenario.testers.some((t) => t.id === id))
@@ -215,9 +298,29 @@ const server = createServer(async (req, res) => {
           })
         return send(res, 200, { ok: true })
       }
-      const payload = await body(req)
+      const payload = await body(req, action === 'frame' ? MAX_FRAME_BODY : MAX_BODY)
+      if (action === 'frame') {
+        // No query string or fragment: links from emails carry login and tracking tokens.
+        const url = URL.parse(String(payload.url ?? ''))
+        const shown = url ? `${url.origin}${url.pathname}` : ''
+        live.frame(id, shown, Buffer.from(String(payload.data ?? ''), 'base64'))
+        return send(res, 200, { ok: true })
+      }
+      if (action === 'feed') {
+        const kind = String(payload.kind)
+        if (!['say', 'act', 'bug', 'ux', 'feeling'].includes(kind))
+          return send(res, 400, { error: 'unknown kind' })
+        live.push('feed', { tester: id, kind, text: String(payload.text ?? '').slice(0, 2000) })
+        return send(res, 200, { ok: true })
+      }
       if (action === 'cost') {
         spent.set(id, Math.max(Number(payload.costUsd) || 0, spent.get(id) ?? 0))
+        live.push('cost', {
+          tester: id,
+          costUsd: spent.get(id),
+          turns: Number(payload.turns) || 0,
+          total: totalSpent(),
+        })
         const stop = budgetStop()
         if (stop) console.log(`[orchestrator] ${stop} ($${totalSpent().toFixed(2)} spent)`)
         return send(res, 200, { ok: true, stop })
@@ -234,9 +337,11 @@ const server = createServer(async (req, res) => {
       if (typeof name !== 'string' || !me.phases.some((p) => p.emits.includes(name)))
         return send(res, 403, { error: `${String(name)} is not one of your events` })
       console.log(`[orchestrator] event ${name} from ${me.id}${key ? ` (key ${key})` : ''}`)
-      return send(res, 201, bus.emit(name, me.id, data ?? null, key ? String(key) : undefined))
+      const event = bus.emit(name, me.id, data ?? null, key ? String(key) : undefined)
+      live.push('bus', { event })
+      return send(res, 201, event)
     }
-    const mailbox = new Mailbox(mailpitUrl, testerEmail(me), mailpitAuth)
+    const mailbox = mailboxOf(me)
     if (req.method === 'GET' && url.pathname === '/mail')
       return send(res, 200, await mailbox.list(Number(url.searchParams.get('limit') ?? 20)))
     if (req.method === 'POST' && url.pathname === '/mail/send') {
@@ -266,6 +371,14 @@ async function phaseProgress(
     .find((t) => t.id === id)
     ?.phases.find((p) => p.id === payload.phase)
   const at = new Date().toISOString()
+  live.push('phase', {
+    tester: id,
+    phase: String(payload.phase),
+    state,
+    verdict: payload.verdict,
+    expectations: payload.expectations,
+    note: payload.note,
+  })
   phaseLog.push({
     tester: id,
     phase: String(payload.phase),

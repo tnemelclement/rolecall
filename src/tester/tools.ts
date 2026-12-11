@@ -23,6 +23,8 @@ type ToolContext = {
   expectations: () => string[]
   onExpectations: (results: ExpectationResult[]) => void
   observations: Observation[]
+  /** Called with each observation as it is recorded (the dashboard shows it right away). */
+  onObservation?: (o: Observation) => void
   startedAt: number
 }
 
@@ -143,7 +145,9 @@ export function testerTools(ctx: ToolContext) {
         'Write down a bug, a UX friction or your feeling as the persona, right when you notice it. Quote yourself in the first person for feelings.',
         { kind: z.enum(['bug', 'ux', 'feeling']), text: z.string() },
         async ({ kind, text: note }) => {
-          ctx.observations.push({ kind, text: note, at: Date.now() - ctx.startedAt })
+          const o: Observation = { kind, text: note, at: Date.now() - ctx.startedAt }
+          ctx.observations.push(o)
+          ctx.onObservation?.(o)
           return text('Noted')
         },
       ),
