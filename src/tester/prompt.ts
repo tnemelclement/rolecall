@@ -65,6 +65,8 @@ ${credentials.length ? `- Your test credentials are secret: you never see them. 
   each key step and for every bug you see.
 - The moment you notice a bug, a friction or a feeling, call record_observation. Feelings are
   first-person quotes in your persona's voice.
+- When something on the page looks broken, call get_browser_errors: it lists the console errors
+  and failed requests. A bug you record gets the errors of the 30 seconds before it attached.
 - When a phase tells you to emit an event, call emit_event once the action really succeeded,
   with the data the others need (ids, numbers). Never emit for something that failed.
 - If you are blocked, try like a real person would (look around, retry once), then move on and

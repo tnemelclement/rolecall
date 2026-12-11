@@ -76,6 +76,8 @@ expected results.
 - **Expected results** per phase, judged by the tester with evidence: the run passes or fails.
 - **A live dashboard**: every browser, every tester's feed, the run timeline, bugs, mail and
   spend; history and replay of past runs.
+- **Console and network logs** of every browser, masked: live in the dashboard, saved per
+  tester (JSONL and HAR), and attached to the bugs the testers report.
 - **Checkpoints and resume**: fix the bug, replay only the phase that failed.
 - **Real apps**: https via a per-run CA, external staging sites, Stripe test mode, setup and
   teardown hooks, database snapshots.
@@ -221,6 +223,55 @@ framework), served as is, with server-sent events for updates. No build step and
 dependency, like the rest of the repository: the image copies `src/` and the page is there.
 A Vite front would add a toolchain and a build to keep in sync with the image for a single
 screen.
+
+### Console and network logs
+
+Each tester's browser console and network traffic are captured over CDP (a second Playwright
+MCP `--init-page` hook, next to the screencast), whatever the agent does:
+
+- **console**: `console.log`, `info`, `warn` and `error`, uncaught exceptions and unhandled
+  promise rejections with their stack, browser errors (CSP, mixed content), with the page URL
+  and the time;
+- **network**, one line per request: method, URL, status, resource type, duration, size and
+  the error if it failed (DNS, CORS, refused by the egress proxy, origin not allowed). 4xx,
+  5xx and network errors are marked as failed; a request the page cancelled is not.
+
+Where it shows up:
+
+- **Dashboard**: a _Console_ and a _Network_ panel, live and in the replay, filtered by tester
+  and with an _errors only_ switch. A red badge on a tester's tile counts its console errors
+  and failed requests; click it to see them.
+- **Run folder**: `runs/<run>/<tester>/console.jsonl`, `network.jsonl` and `network.har`
+  (import it in Chrome's or Firefox's DevTools, Network tab).
+- **The agent**: the `get_browser_errors` tool lists the latest errors. When it records a bug,
+  the errors of the 30 seconds before (not yet attached to an earlier bug) are attached to it (URL, status, message, stack excerpt),
+  in its report's observation log. `report.md` and `summary.md` have a _Console & network
+  errors_ section.
+- **Checkpoints** keep the logs captured so far; a resumed run appends to them.
+
+Bodies are not captured. To keep those of the failing responses (4xx, 5xx) and their request:
+
+```yaml
+capture:
+  errorBodies: true # default false
+  maxBodyBytes: 2048 # cut there (default 2048, max 65536)
+```
+
+![Console and network panels](docs/dashboard/4-console-network.jpg)
+
+**Masking.** The hook writes raw entries to the container's `/tmp`; the tester process masks
+them before they reach the run folder or the dashboard: `Authorization`, `Cookie`,
+`Set-Cookie` and token-like headers; query parameters, fragments, JSON keys and form fields
+that look like passwords, tokens, sessions or codes; `Bearer …`, `password=…` in free text;
+and every known value: the tester's credentials and the one-time codes it read in its mail,
+also URL- and JSON-encoded. The agent's own calls (orchestrator, API relay) never go through
+the browser and are dropped if they ever did. `test/devlog.test.ts` checks that a known
+secret appears in no file of a run and nowhere in the dashboard stream. Masking by key name
+is a best effort: an app that puts a secret in a field named `data` is only covered when that
+value is a scenario credential.
+
+The demo shop plants a `console.error` and a 500 on its product page (`DEMO_BROWSER_ERRORS=0`
+turns them off).
 
 ### Starting on a click
 
@@ -550,6 +601,7 @@ unchanged.
 
 | Version | Change                                                                                       |
 | ------- | -------------------------------------------------------------------------------------------- |
+| 0.6     | `capture: { errorBodies, maxBodyBytes }` (console and network logs)                          |
 | 0.4     | `target.snapshot`, `target.restore` (checkpoints and `resume`)                               |
 | 0.3     | `target.serveHttps` (TLS proxy with a per-run CA)                                            |
 | 0.3     | `run.startPaused`, `run.startTimeoutMinutes`, `run.setupTimeoutMinutes`                      |

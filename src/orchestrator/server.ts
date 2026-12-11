@@ -7,7 +7,7 @@ import { type ResolvedScenario, testerEmail } from '../scenario.ts'
 import { Mailbox, smtpSend } from '../tester/mail.ts'
 import { type Credential, startAuthRelay } from './auth-relay.ts'
 import { Bus, type BusEvent, type WantedEvent } from './bus.ts'
-import { Live } from './live.ts'
+import { devlogEvents, Live } from './live.ts'
 import { type PhaseResult, type TesterResult, writeSummary } from './summary.ts'
 
 /**
@@ -28,6 +28,7 @@ import { type PhaseResult, type TesterResult, writeSummary } from './summary.ts'
  *   tester  POST /testers/:id/done       TesterResult            tester finished
  *   tester  POST /testers/:id/feed       { kind, text }          dashboard: thought, action, note
  *   tester  POST /testers/:id/frame      { url, data }           dashboard: browser frame (JPEG)
+ *   tester  POST /testers/:id/devlog     { console, network }    dashboard: browser logs (masked)
  *   admin   POST /testers/:id/exited                             container stopped
  *   admin   GET  /hooks/next | POST /hooks/:id                   the CLI runs setup / teardown /
  *                                                                 checkpoint
@@ -40,7 +41,7 @@ import { type PhaseResult, type TesterResult, writeSummary } from './summary.ts'
 /** Node's fetch gives up after 300 s without response headers: answer well before that. */
 export const LONG_POLL_MS = 25_000
 const MAX_BODY = 64 * 1024
-/** A frame is a base64 JPEG of 960x600 at most. */
+/** A frame is a base64 JPEG of 960x600 at most; a devlog batch is 400 short entries at most. */
 const MAX_FRAME_BODY = 1024 * 1024
 
 const runDir = process.env.RUN_DIR ?? '/run-out'
@@ -409,7 +410,7 @@ const server = createServer(async (req, res) => {
     }
 
     const testerRoute = url.pathname.match(
-      /^\/testers\/([a-z0-9-]+)\/(phase|cost|done|exited|feed|frame)$/,
+      /^\/testers\/([a-z0-9-]+)\/(phase|cost|done|exited|feed|frame|devlog)$/,
     )
     if (req.method === 'POST' && testerRoute) {
       const [, id = '', action] = testerRoute
@@ -431,7 +432,14 @@ const server = createServer(async (req, res) => {
           })
         return send(res, 200, { ok: true })
       }
-      const payload = await body(req, action === 'frame' ? MAX_FRAME_BODY : MAX_BODY)
+      const payload = await body(
+        req,
+        action === 'frame' || action === 'devlog' ? MAX_FRAME_BODY : MAX_BODY,
+      )
+      if (action === 'devlog') {
+        for (const { type, ...e } of devlogEvents(id, payload)) live.push(type, e)
+        return send(res, 200, { ok: true })
+      }
       if (action === 'frame') {
         // No query string or fragment: links from emails carry login and tracking tokens.
         const url = URL.parse(String(payload.url ?? ''))

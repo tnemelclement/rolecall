@@ -85,6 +85,8 @@ export function describeAction(tool: string, input: Record<string, unknown>): st
       return `Email ${input.to}: ${q(input.subject)}`
     case 'report_expectations':
       return 'Judge the expected results'
+    case 'get_browser_errors':
+      return 'Check the browser errors'
     case 'record_observation':
       return `Note a ${input.kind === 'ux' ? 'UX friction' : input.kind}`
     case 'Read':

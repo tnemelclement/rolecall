@@ -10,5 +10,7 @@ services:
       MERCHANT_EMAIL: marc@testers.local
       # 1 fixes the planted tracking-link bug (to try a resume: see the README).
       FIX_TRACKING_LINK: ${DEMO_FIX_TRACKING_LINK:-0}
+      # 0 turns off the planted browser errors (a console.error and a 500 on the product page).
+      BROWSER_ERRORS: ${DEMO_BROWSER_ERRORS:-1}
     ports:
       - "3000"

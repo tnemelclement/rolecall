@@ -87,3 +87,37 @@ export class Live {
     for (const res of this.clients) res.end()
   }
 }
+
+/**
+ * Dashboard events from a tester's devlog batch (already masked by the tester): known fields
+ * only, strings cut short, so the page and live.jsonl get nothing else.
+ */
+export function devlogEvents(tester: string, payload: Record<string, unknown>) {
+  const str = (v: unknown, n: number) => (v === undefined ? undefined : String(v).slice(0, n))
+  const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : undefined)
+  const list = (v: unknown) =>
+    Array.isArray(v) ? (v as Record<string, unknown>[]).slice(0, 200) : []
+  return [
+    ...list(payload.console).map((e) => ({
+      type: 'console',
+      tester,
+      level: ['log', 'info', 'warn', 'error'].includes(String(e.level)) ? String(e.level) : 'log',
+      kind: str(e.kind, 20),
+      text: str(e.text, 600) ?? '',
+      page: str(e.page, 300),
+      stack: str(e.stack, 600),
+    })),
+    ...list(payload.network).map((e) => ({
+      type: 'net',
+      tester,
+      method: str(e.method, 10),
+      url: str(e.url, 400) ?? '',
+      status: num(e.status),
+      rtype: str(e.type, 20),
+      ms: num(e.ms),
+      size: num(e.size),
+      error: str(e.error, 200),
+      failed: e.failed === true,
+    })),
+  ]
+}

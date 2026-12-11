@@ -16,6 +16,12 @@ target:
   restore:
     - url: http://shop:3000/__test/restore
 
+# Browser logs: console and network are always captured (masked). Keep the bodies of the
+# 4xx/5xx responses too, cut at 2 KB, to see what the planted 500 said.
+capture:
+  errorBodies: true
+  maxBodyBytes: 2048
+
 limits: # per tester
   maxTurns: 45
   maxMinutes: 15

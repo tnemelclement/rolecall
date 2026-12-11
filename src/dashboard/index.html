@@ -149,6 +149,25 @@ aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-ro
 .modal .close { position: absolute; top: 14px; right: 18px; }
 .mailbody { white-space: pre-wrap; font-family: var(--mono); font-size: 12px; padding: 12px; overflow: auto; }
 
+.errs { font-size: 11px; font-weight: 700; font-family: var(--mono); padding: 0 6px; border-radius: 99px;
+  background: #3a1219; color: var(--red); border: 1px solid #5a2630; white-space: nowrap; }
+.devtools { grid-column: 1 / -1; }
+.devtools .tabs { display: flex; gap: 4px; }
+.devtools .tab { border: 1px solid var(--line2); background: var(--panel2); border-radius: 5px; padding: 1px 9px;
+  font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.devtools .tab.on { color: var(--cyan); border-color: #1e4a5e; }
+.devtools .tab .n { color: var(--red); margin-left: 4px; }
+.devtools select, .devtools label { font: inherit; font-size: 11px; text-transform: none; letter-spacing: 0; color: var(--muted); }
+.devtools select { background: var(--panel2); border: 1px solid var(--line2); border-radius: 5px; color: var(--text); }
+.devscroll { height: 260px; }
+.dl { display: grid; grid-template-columns: 52px 74px 1fr; gap: 6px; padding: 2px 12px; font-size: 12px; font-family: var(--mono); }
+.dl .t { color: var(--dim); font-size: 11px; }
+.dl .who { font-weight: 400; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl .x { white-space: pre-wrap; word-break: break-all; color: #9fb3c8; }
+.dl.lv-warn .x { color: var(--amber); }
+.dl.lv-error .x, .dl.failed .x { color: var(--red); }
+.dl .st { display: inline-block; min-width: 34px; }
+.dl .meta { color: var(--dim); }
 .history { grid-column: 1 / -1; }
 .runs { width: 100%; border-collapse: collapse; }
 .runs th, .runs td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
@@ -226,11 +245,11 @@ const frameSeq = {}        // live: latest frame seq per tester
 
 function reduce(list) {
   const s = { run: null, testers: {}, order: [], timeline: [], issues: [], mails: [], end: null,
-    total: 0, t0: 0, now: 0 }
+    total: 0, t0: 0, now: 0, console: [], net: [] }
   const T = (id) => {
     s.testers[id] ??= {
     id, persona: id, phases: {}, phase: null, state: null, url: '', cost: 0, turns: 0,
-    feed: [], result: null, frameFile: null, maxBudgetUsd: 0 }
+    feed: [], result: null, frameFile: null, maxBudgetUsd: 0, consoleErrors: 0, netErrors: 0 }
     return s.testers[id]
   }
   for (const e of list) {
@@ -289,6 +308,8 @@ function reduce(list) {
       case 'cost': { const x = T(e.tester); x.cost = e.costUsd || 0; x.turns = e.turns || x.turns; break }
       case 'frame': { const x = T(e.tester); if (e.url) x.url = e.url; if (e.file) x.frameFile = e.file; break }
       case 'mail': s.mails.push(e); break
+      case 'console': { s.console.push(e); if (e.level === 'error') T(e.tester).consoleErrors++; break }
+      case 'net': { s.net.push(e); if (e.failed) T(e.tester).netErrors++; break }
       case 'done': {
         const x = T(e.tester); x.result = e.result
         x.cost = e.result?.costUsd ?? x.cost; x.turns = e.result?.turns || x.turns
@@ -363,12 +384,15 @@ function tile(x, s) {
     const img = h('img', { alt: '' })
     t = tiles[x.id] = {
       el: null, img, who: h('span', { class: 'who' }), role: h('span', { class: 'role' }),
-      state: h('span', { class: 'state' }), empty: h('div', { class: 'empty' }, 'No frame yet'),
+      state: h('span', { class: 'state' }), errs: h('span', { class: 'errs', onclick: (ev) => {
+        ev.stopPropagation(); dev.tester = x.id; dev.errorsOnly = true
+        dev.tab = (state?.testers[x.id]?.consoleErrors ?? 0) ? 'console' : 'net'
+        schedule(); layout?.dev.panel.scrollIntoView({ behavior: 'smooth' }) } }), empty: h('div', { class: 'empty' }, 'No frame yet'),
       last: h('div', { class: 'last' }), phase: h('span', { class: 'phase-tag' }),
       url: h('span', { class: 'url' }), meters: h('span', { class: 'meters' }),
     }
     t.el = h('div', { class: 'tile', onclick: () => { zoomed = x.id; renderModal() } },
-      h('div', { class: 'tile-head' }, t.who, t.role, t.state),
+      h('div', { class: 'tile-head' }, t.who, t.role, t.errs, t.state),
       h('div', { class: 'screen' }, t.empty, img, t.last),
       h('div', { class: 'tile-foot' }, t.phase, t.url, t.meters))
   }
@@ -379,6 +403,10 @@ function tile(x, s) {
   t.role.textContent = p.role || x.id
   t.state.className = `state st-${st}`
   t.state.textContent = label
+  const errs = x.consoleErrors + x.netErrors
+  t.errs.hidden = !errs
+  t.errs.textContent = `⚠ ${errs}`
+  t.errs.title = `${x.consoleErrors} console error(s), ${x.netErrors} failed request(s): see Console and Network below`
   t.phase.textContent = x.phase ? `${x.phase} · ${x.phases[x.phase]?.state ?? ''}` : '—'
   t.url.textContent = shortUrl(x.url)
   t.url.title = x.url
@@ -409,6 +437,47 @@ function fill(box, nodes) {
 
 const feedBoxes = {}
 let layout = null
+// Console / Network panel: the filters survive renders and mode changes.
+const dev = { tab: 'console', tester: '', errorsOnly: false }
+function devPanel() {
+  const box = { scroll: h('div', { class: 'scroll devscroll' }), tabs: {}, select: h('select', {}),
+    check: h('input', { type: 'checkbox' }), count: h('span', { class: 'count' }) }
+  for (const [k, label] of [['console', 'Console'], ['net', 'Network']])
+    box.tabs[k] = h('button', { type: 'button', class: 'tab', onclick: () => { dev.tab = k; schedule() } }, label, h('span', { class: 'n' }))
+  box.select.addEventListener('change', () => { dev.tester = box.select.value; schedule() })
+  box.check.addEventListener('change', () => { dev.errorsOnly = box.check.checked; schedule() })
+  box.panel = h('section', { class: 'panel devtools' },
+    h('h2', {}, h('span', { class: 'tabs' }, box.tabs.console, box.tabs.net), box.select,
+      h('label', {}, box.check, ' errors only'), box.count), box.scroll)
+  return box
+}
+function renderDev(s) {
+  const box = layout.dev
+  const opts = [['', 'All testers'], ...s.order.map((id) => [id, splitPersona(s.testers[id].persona).name])]
+  if (box.select.options.length !== opts.length)
+    box.select.replaceChildren(...opts.map(([v, l]) => h('option', { value: v }, l)))
+  box.select.value = dev.tester
+  box.check.checked = dev.errorsOnly
+  for (const k of ['console', 'net']) {
+    box.tabs[k].className = `tab${dev.tab === k ? ' on' : ''}`
+    const n = s[k].filter((e) => (!dev.tester || e.tester === dev.tester) && (k === 'net' ? e.failed : e.level === 'error')).length
+    box.tabs[k].lastChild.textContent = n ? n : ''
+  }
+  const who = (id) => splitPersona(s.testers[id]?.persona ?? id).name
+  const list = s[dev.tab].filter((e) => (!dev.tester || e.tester === dev.tester) &&
+    (!dev.errorsOnly || (dev.tab === 'net' ? e.failed : e.level === 'error')))
+  box.count.textContent = list.length
+  const lines = list.slice(-300).map((e) => dev.tab === 'net'
+    ? h('div', { class: `dl${e.failed ? ' failed' : ''}`, title: e.url },
+      h('span', { class: 't' }, clock(e.at - s.t0)), h('span', { class: 'who' }, who(e.tester)),
+      h('span', { class: 'x' }, h('span', { class: 'st' }, e.error ? 'ERR' : String(e.status ?? '…')), ` ${e.method} ${e.url}`,
+        h('span', { class: 'meta' }, `  ${e.rtype || ''} · ${e.ms ?? 0} ms · ${e.size ?? 0} B${e.error ? ` · ${e.error}` : ''}`)))
+    : h('div', { class: `dl lv-${e.level}`, title: e.page || '' },
+      h('span', { class: 't' }, clock(e.at - s.t0)), h('span', { class: 'who' }, who(e.tester)),
+      h('span', { class: 'x' }, `${e.kind && e.kind !== 'console' ? `[${e.kind}] ` : ''}${e.level === 'log' ? '' : `${e.level}: `}${e.text}`,
+        e.stack ? h('span', { class: 'meta' }, `\n${e.stack}`) : null)))
+  fill(box.scroll, lines.length ? lines : [h('div', { class: 'none' }, dev.tab === 'net' ? 'No request yet.' : 'No console message yet.')])
+}
 function buildLayout() {
   const main = $('main')
   main.replaceChildren()
@@ -419,6 +488,7 @@ function buildLayout() {
     tl: h('div', { class: 'scroll tl' }), tlCount: h('span', { class: 'count' }),
     issues: h('div', { class: 'scroll issues' }), issuesCount: h('span', { class: 'count' }),
     mails: h('div', { class: 'scroll mails' }), mailsCount: h('span', { class: 'count' }),
+    dev: devPanel(),
   }
   main.append(layout.banner, layout.mosaic,
     h('aside', {},
@@ -476,7 +546,8 @@ function render() {
   } else layout.banner.hidden = true
 
   layout.mosaic.replaceChildren(...s.order.map((id) => tile(s.testers[id], s)))
-  layout.feeds.replaceChildren(...s.order.map((id) => {
+  renderDev(s)
+  layout.feeds.replaceChildren(layout.dev.panel, ...s.order.map((id) => {
     const x = s.testers[id]
     let box = feedBoxes[id]
     if (!box) box = feedBoxes[id] = {

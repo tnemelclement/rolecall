@@ -132,6 +132,7 @@ export function renderSummary(input: {
   for (const [title, pattern] of [
     ['Bugs', /bug/i],
     ['UX frictions', /friction/i],
+    ['Console & network errors', /console & network/i],
   ] as const) {
     out.push('', `## ${title}`, '')
     for (const t of scenario.testers) {

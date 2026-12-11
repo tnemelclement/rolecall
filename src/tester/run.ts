@@ -17,6 +17,7 @@ import { type PhaseResult, phaseVerdict, type TesterResult } from '../orchestrat
 import { type Phase, type TesterConfig, testerEmail } from '../scenario.ts'
 import { browserArgs, trustRunCa } from './browser.ts'
 import { OrchestratorClient } from './bus-client.ts'
+import { DevLog, errorLine } from './devlog.ts'
 import { exportTimeline, type TimelineEntry } from './export.ts'
 import { describeAction, type FeedEntry, feedText } from './feed.ts'
 import { BLOCKED_BROWSER_TOOLS, isToolAllowed, secretsDotenv } from './policy.ts'
@@ -45,6 +46,9 @@ const transcriptFile = join(outDir, 'transcript.jsonl')
 const secretsFile = '/tmp/rolecall-secrets.env'
 const playwrightConfig = '/tmp/rolecall-playwright.json'
 const framesDir = '/tmp/rolecall-frames'
+/** devtools.ts writes the raw console and network here; devlog.ts masks it into the run folder. */
+const devlogDir = '/tmp/rolecall-devlog'
+const devlogRaw = join(devlogDir, 'raw.jsonl')
 /** Browser state and summary for checkpoints (session cookies: 0600, hidden from the agent). */
 const stateDir = join(outDir, 'state')
 const resumeState = join(outDir, 'resume', 'storage-state.json')
@@ -127,6 +131,25 @@ async function phaseState(payload: Record<string, unknown>): Promise<PhaseReply>
 
 // --- Dashboard: the feed, the latest browser frame and the spend so far, best effort.
 let secretValues: string[] = []
+/** One-time codes the tester read in its mail: masked like credentials in the browser logs. */
+const otps: string[] = []
+const hostOf = (u: string | undefined) => (u ? (URL.parse(u)?.hostname ?? '') : '')
+const devlog = new DevLog({
+  outDir,
+  startedAt,
+  secrets: () => [...secretValues, ...otps],
+  // The agent's own traffic (orchestrator, API relay) never goes through the browser; belt and braces.
+  skipHosts: [hostOf(orchestrator.url), hostOf(process.env.ANTHROPIC_BASE_URL)].filter(Boolean),
+})
+/** Masks what the browser logged since the last call, then sends it to the dashboard. */
+function relayDevlog(): void {
+  try {
+    devlog.pump(devlogRaw)
+  } catch {}
+  const batch = devlog.drain()
+  if (batch.console.length || batch.network.length)
+    orchestrator.call(`/testers/${testerId}/devlog`, batch).catch(() => {})
+}
 function feed(entry: FeedEntry): void {
   orchestrator
     .call(`/testers/${testerId}/feed`, {
@@ -248,6 +271,7 @@ async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
     phases.push(result)
     // A passed phase gets a checkpoint: the browser state first, the orchestrator does the rest.
     const checkpoint = result.state === 'done' && (result.verdict ?? 'passed') === 'passed'
+    relayDevlog()
     writeSummary(phase.id, result.verdict ?? result.state, since)
     if (checkpoint) await saveBrowserState()
     const done = await phaseState({ ...result, phase: phase.id, state: 'done', checkpoint })
@@ -301,7 +325,15 @@ async function main(): Promise<void> {
   secretValues = Object.values(secrets)
   writeFileSync(secretsFile, secretsDotenv(secrets), { mode: 0o600 })
 
-  const mailbox = orchestrator.mailbox(testerEmail(c.tester))
+  const inbox = orchestrator.mailbox(testerEmail(c.tester))
+  const mailbox: typeof inbox = {
+    ...inbox,
+    read: async (id) => {
+      const mail = await inbox.read(id)
+      if (mail.otp) otps.push(mail.otp)
+      return mail
+    },
+  }
   const memoryFile = join(memoryDir, 'notes.md')
   const prompt = systemPrompt({
     config: c,
@@ -345,9 +377,12 @@ async function main(): Promise<void> {
     // view (a CDP screencast, headless or not, inside the same filters).
     '--init-page',
     join(import.meta.dirname, 'browser-state.ts'),
+    join(import.meta.dirname, 'devtools.ts'),
     ...(screencast ? [join(import.meta.dirname, 'screencast.ts')] : []),
   ]
   browserEnv.ROLECALL_STATE_DIR = stateDir
+  browserEnv.ROLECALL_DEVLOG_DIR = devlogDir
+  browserEnv.ROLECALL_ERROR_BODIES = String(c.capture?.errorBodies ? c.capture.maxBodyBytes : 0)
   if (screencast) browserEnv.ROLECALL_FRAMES_DIR = framesDir
   const q = query({
     prompt: conversation(c),
@@ -375,7 +410,17 @@ async function main(): Promise<void> {
           expectations: () => current?.phase.expect ?? [],
           onExpectations: (results) => current?.results.push(...results),
           observations,
-          onObservation: (o) => feed({ kind: o.kind, text: o.text }),
+          onObservation: (o) =>
+            feed({
+              kind: o.kind,
+              text: o.errors?.length
+                ? `${o.text} (+${o.errors.length} browser error${o.errors.length > 1 ? 's' : ''} attached)`
+                : o.text,
+            }),
+          browserErrors: (sinceMs) => {
+            relayDevlog()
+            return devlog.recentErrors(sinceMs).map(errorLine)
+          },
           startedAt,
         }),
       },
@@ -383,6 +428,7 @@ async function main(): Promise<void> {
   })
   interrupt = () => q.interrupt()
   const frames = screencast ? relayFrames() : undefined
+  const devlogTimer = setInterval(relayDevlog, 1000)
   // Spend between phases, for the dashboard and the run budget. shortcut: experimental SDK
   // call, guarded; without it the cost only moves at each phase end (result message).
   let lastUsage = 0
@@ -453,6 +499,7 @@ async function main(): Promise<void> {
   } finally {
     clearTimeout(deadline)
     clearInterval(frames)
+    clearInterval(devlogTimer)
   }
 }
 
@@ -484,12 +531,19 @@ function finish(): void {
     : ''
   const header = `# Test report: ${testerId}\n\n| Status | Turns | Cost | Duration |\n|---|---|---|---|\n| ${status}${failure ? ` (${failure})` : ''} | ${turns} | $${costUsd.toFixed(2)} | ${(durationMs / 60_000).toFixed(1)} min |\n`
   const log = observations.length
-    ? `\n## Observation log\n\n${observations.map((o) => `- [${Math.round(o.at / 1000)}s] **${o.kind}**: ${o.text}`).join('\n')}\n`
+    ? `\n## Observation log\n\n${observations.map((o) => `- [${Math.round(o.at / 1000)}s] **${o.kind}**: ${o.text}${(o.errors ?? []).map((e) => `\n  - ${e.replace(/\n\s+/g, ' ')}`).join('')}`).join('\n')}\n`
     : ''
+  let errors = ''
+  try {
+    relayDevlog()
+    errors = `\n${devlog.finish(process.env.npm_package_version ?? 'dev')}`
+  } catch (error) {
+    console.error(`[${testerId}] could not write the browser logs`, error)
+  }
   try {
     writeFileSync(
       join(outDir, 'report.md'),
-      `${header}\n${report.trim()}\n${expectedSection}${log}`,
+      `${header}\n${report.trim()}\n${expectedSection}${errors}${log}`,
     )
     for (const file of [...listFiles(playwrightDir), ...listFiles(outDir)].filter((f) =>
       /\.(png|jpe?g)$/i.test(f),

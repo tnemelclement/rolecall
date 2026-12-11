@@ -3,7 +3,20 @@ import { z } from 'zod'
 import type { OrchestratorClient } from './bus-client.ts'
 import { type MailReader, waitForMail } from './mail.ts'
 
-export type Observation = { kind: 'bug' | 'ux' | 'feeling'; text: string; at: number }
+export type Observation = {
+  kind: 'bug' | 'ux' | 'feeling'
+  text: string
+  at: number
+  /** For a bug: the browser's console and network errors of the 30 seconds before it (not already attached to an earlier bug). */
+  errors?: string[]
+}
+
+/**
+ * A bug gets the browser errors of this window before it, at most BUG_ERRORS of them, minus
+ * those an earlier bug already got.
+ */
+export const BUG_WINDOW_MS = 30_000
+const BUG_ERRORS = 5
 
 /** The tester's verdict on one expected result of the current phase. */
 export type ExpectationResult = { expectation: string; met: boolean; evidence: string }
@@ -25,6 +38,8 @@ type ToolContext = {
   observations: Observation[]
   /** Called with each observation as it is recorded (the dashboard shows it right away). */
   onObservation?: (o: Observation) => void
+  /** The browser's latest console and network errors (masked), one line each, oldest first. */
+  browserErrors?: (sinceMs?: number) => string[]
   startedAt: number
 }
 
@@ -40,6 +55,7 @@ const text = (value: unknown) => ({
 /** The tester's own tools: event bus, mailbox, peer mail and live observations. */
 export function testerTools(ctx: ToolContext) {
   const { orchestrator, mailbox } = ctx
+  const attached = new Set<string>()
   return createSdkMcpServer({
     name: 'tester',
     version: '0.1.0',
@@ -146,9 +162,28 @@ export function testerTools(ctx: ToolContext) {
         { kind: z.enum(['bug', 'ux', 'feeling']), text: z.string() },
         async ({ kind, text: note }) => {
           const o: Observation = { kind, text: note, at: Date.now() - ctx.startedAt }
+          const errors =
+            kind === 'bug'
+              ? (ctx.browserErrors?.(BUG_WINDOW_MS) ?? []).filter((e) => !attached.has(e))
+              : []
+          if (errors.length) o.errors = errors.slice(-BUG_ERRORS)
+          for (const e of o.errors ?? []) attached.add(e)
           ctx.observations.push(o)
           ctx.onObservation?.(o)
-          return text('Noted')
+          return text(
+            o.errors
+              ? `Noted, with the browser errors of the last 30 seconds:\n${o.errors.join('\n')}`
+              : 'Noted',
+          )
+        },
+      ),
+      tool(
+        'get_browser_errors',
+        "The browser's latest console errors (console.error, uncaught exceptions, rejected promises) and failed requests (4xx, 5xx, network errors), with URL, status, message and stack. Look at them when something on the page seems broken.",
+        { sinceSeconds: z.number().int().min(1).max(3600).optional() },
+        async ({ sinceSeconds }) => {
+          const lines = ctx.browserErrors?.(sinceSeconds && sinceSeconds * 1000) ?? []
+          return text(lines.length ? lines.join('\n') : 'No console or network error.')
         },
       ),
     ],

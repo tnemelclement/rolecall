@@ -21,6 +21,8 @@ const SMTP_HOST = process.env.SMTP_HOST ?? 'localhost'
 const SMTP_PORT = Number(process.env.SMTP_PORT ?? 1025)
 const MERCHANT_EMAIL = process.env.MERCHANT_EMAIL ?? 'merchant@testers.local'
 const FIX_TRACKING_LINK = process.env.FIX_TRACKING_LINK === '1'
+/** 0 turns off the planted browser errors: a console.error and a 500 on the product page. */
+const BROWSER_ERRORS = process.env.BROWSER_ERRORS !== '0'
 // Served in https (target.serveHttps): a __Host- cookie, Secure, as in production.
 const SESSION = BASE_URL.startsWith('https:') ? '__Host-session' : 'session'
 const SECURE = BASE_URL.startsWith('https:') ? '; Secure' : ''
@@ -147,9 +149,25 @@ async function shop(req: IncomingMessage, res: ServerResponse, url: URL): Promis
 <label for="name">Full name</label><input id="name" name="name" required>
 <label for="email">Email</label><input id="email" name="email" type="email" required>
 <label for="address">Delivery address</label><textarea id="address" name="address" rows="3" required></textarea>
-<button type="submit">Place order</button></form></div>`,
+<button type="submit">Place order</button></form></div>
+<div class="card" id="related" hidden></div>${
+          BROWSER_ERRORS
+            ? `<script>
+console.error('Stock widget: could not read the stock level of ${p.id}')
+fetch('/api/recommendations?product=${p.id}').then((r) => {
+  if (!r.ok) throw new Error('recommendations: HTTP ' + r.status)
+})
+</script>`
+            : ''
+        }`,
       ),
     )
+    return true
+  }
+  // Planted: the recommendations service is down (BROWSER_ERRORS=0 to turn it off).
+  if (req.method === 'GET' && url.pathname === '/api/recommendations') {
+    res.writeHead(BROWSER_ERRORS ? 500 : 200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(BROWSER_ERRORS ? { error: 'recommendation engine unavailable' } : []))
     return true
   }
   if (req.method === 'POST' && url.pathname === '/order') {

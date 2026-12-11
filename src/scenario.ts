@@ -133,6 +133,16 @@ export const scenarioSchema = z.object({
     .prefault({}),
   /** Expose a noVNC port per tester to watch the browsers live (relaxes network isolation). */
   live: z.boolean().default(false),
+  /**
+   * The browsers' console and network logs (always captured, masked). Bodies are not kept,
+   * unless errorBodies: then those of 4xx/5xx responses (and their request), cut at maxBodyBytes.
+   */
+  capture: z
+    .object({
+      errorBodies: z.boolean().default(false),
+      maxBodyBytes: z.number().int().positive().max(65_536).default(2048),
+    })
+    .prefault({}),
   testers: z.array(tester).min(1),
 })
 
@@ -311,6 +321,8 @@ export type TesterConfig = {
   proxy?: { server: string; bypass: string[] }
   /** Set by `rolecall resume`: the phases already passed and where the tester was. */
   resume?: TesterResume
+  /** Console and network capture options (scenario `capture`). */
+  capture?: Scenario['capture']
 }
 
 /** Origins that are not services of the app compose file: reached through the egress proxy. */
@@ -329,6 +341,7 @@ export function testerConfig(s: Scenario, t: Tester, services: string[] = []): T
     allowedOrigins: [...s.target.allowedOrigins, ...egress.map((h) => `https://${h}`)],
     secureOrigins: s.target.secureOrigins,
     live: s.live,
+    capture: s.capture,
     limits: testerLimits(s, t),
     // Setup and teardown run on the CLI side: the tester never sees them.
     tester: { ...safe, phases: safe.phases.map((p) => ({ ...p, setup: [], teardown: [] })) },

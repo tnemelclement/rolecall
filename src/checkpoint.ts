@@ -21,7 +21,8 @@ import { redact } from './tester/feed.ts'
  *   events.json     the bus events, with their keys
  *   mails.json      every mail Mailpit held, as text
  *   testers/<id>/   storage-state.json (cookies, localStorage: 0600), browser.json (URL),
- *                   summary.md (what the tester did and learnt), memory.md (its notes)
+ *                   summary.md (what the tester did and learnt), memory.md (its notes),
+ *                   console.jsonl and network.jsonl (the browser logs so far)
  *   app/            what target.snapshot wrote ($ROLECALL_CHECKPOINT_DIR)
  *
  * Credential values and step headers are masked (`<secret>`) in every file but app/, which holds
@@ -29,6 +30,8 @@ import { redact } from './tester/feed.ts'
  */
 
 export const CHECKPOINTS = 'checkpoints'
+/** The browser logs a resumed run starts from (the tester appends to them). */
+const BROWSER_LOGS = ['console.jsonl', 'network.jsonl']
 const DIR_MODE = 0o700
 const FILE_MODE = 0o600
 
@@ -160,6 +163,7 @@ export async function writeCheckpoint(input: {
     for (const [from, to] of [
       [join(input.runDir, t.id, 'state', 'summary.md'), 'summary.md'],
       [join(t.persona, 'memory', 'notes.md'), 'memory.md'],
+      ...BROWSER_LOGS.map((f) => [join(input.runDir, t.id, f), f] as const),
     ] as const) {
       const text = readText(from)
       if (text !== undefined) writePrivate(join(out, to), mask(text, input.secrets))
@@ -320,6 +324,11 @@ export function installResume(input: {
       copyFileSync(state, join(newRunDir, id, 'resume', 'storage-state.json'))
       chmodSync(join(newRunDir, id, 'resume', 'storage-state.json'), FILE_MODE)
     }
+    for (const f of BROWSER_LOGS)
+      if (existsSync(join(dir, f))) {
+        mkdirSync(join(newRunDir, id), { recursive: true })
+        copyFileSync(join(dir, f), join(newRunDir, id, f))
+      }
     out[id] = {
       passed: c.passed[id] ?? [],
       ...(input.only ? { only: id === input.target.tester ? input.target.phase : '' } : {}),
