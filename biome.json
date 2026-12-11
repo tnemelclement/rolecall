@@ -1,6 +1,6 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
-  "files": { "includes": ["**", "!runs", "!**/node_modules"] },
+  "files": { "includes": ["**", "!runs", "!**/node_modules", "!**/memory"] },
   "formatter": { "indentStyle": "space", "lineWidth": 100 },
   "javascript": { "formatter": { "quoteStyle": "single", "semicolons": "asNeeded" } },
   "linter": { "rules": { "suspicious": { "noExplicitAny": "error" } } }

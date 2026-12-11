@@ -213,7 +213,26 @@ Set `maxBudgetUsd` to bound it.
 
 ### Measured run
 
-_Filled in from a real run of `pnpm test:demo`._
+A real run of `pnpm test:demo` (2026-12-11, Claude Sonnet 5.5, 2 testers, 3 phases):
+
+| Tester            | Phases           | Turns | Cost      | Duration |
+| ----------------- | ---------------- | ----- | --------- | -------- |
+| claire (customer) | order, follow-up | 27    | $0.16     | 0.9 min  |
+| marc (merchant)   | process-order    | 29    | $0.16     | 0.8 min  |
+| **Total**         |                  | 56    | **$0.32** | 1.0 min  |
+
+Claire ordered two mugs and emitted `order.placed`. That unlocked Marc's phase: he logged in
+with the code from his email, uploaded the invoice and shipped the order. Then he emitted
+`order.shipped`, which unlocked Claire's follow-up phase. She found one of the two planted bugs:
+the tracking link in the shipping email has no token.
+
+| Claire follows the shipping email                      | Marc ships the order                                |
+| ------------------------------------------------------ | --------------------------------------------------- |
+| ![Access denied](docs/demo-run/claire-03-tracking.png) | ![Order shipped](docs/demo-run/marc-02-shipped.png) |
+
+The same run also shows the limits. Nobody found the other planted bug (quantity 0 accepted),
+and Marc reported a missing "Saved." banner that his own screenshot shows. Budget for longer
+scenarios accordingly: a few dollars per tester for a 15-minute session.
 
 ## Limits
 
