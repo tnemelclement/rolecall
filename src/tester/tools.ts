@@ -1,5 +1,6 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
+import { waitForEvents } from './bus-client.ts'
 import type { Mailbox } from './mail.ts'
 
 export type Observation = { kind: 'bug' | 'ux' | 'feeling'; text: string; at: number }
@@ -10,6 +11,8 @@ type ToolContext = {
   mailbox: Mailbox
   /** Addresses of the other testers: the only recipients send_email accepts. */
   peers: Record<string, string>
+  /** Event names this tester's phases declare: emit_event refuses any other (typos included). */
+  emits: string[]
   observations: Observation[]
   startedAt: number
 }
@@ -42,22 +45,20 @@ export function testerTools(ctx: ToolContext) {
     tools: [
       tool(
         'emit_event',
-        'Tell the other testers that something happened (e.g. "order.placed"), with useful data such as an order number.',
+        `Tell the other testers that something happened, with useful data such as an order number. Allowed names: ${ctx.emits.join(', ') || 'none'}.`,
         { name: z.string(), data: z.record(z.string(), z.unknown()).optional() },
-        async ({ name, data }) =>
-          text(await post(`${orchestratorUrl}/events`, { name, from: ctx.testerId, data })),
+        async ({ name, data }) => {
+          if (!ctx.emits.includes(name))
+            return text(`Refused: "${name}" is not one of your events (${ctx.emits.join(', ')})`)
+          return text(await post(`${orchestratorUrl}/events`, { name, from: ctx.testerId, data }))
+        },
       ),
       tool(
         'wait_for_event',
         'Wait until another tester emits an event. Returns the event data, or why it will not come.',
         { name: z.string(), timeoutSeconds: z.number().int().min(1).max(1800).default(300) },
         async ({ name, timeoutSeconds }) =>
-          text(
-            await post(`${orchestratorUrl}/wait`, {
-              names: [name],
-              timeoutMs: timeoutSeconds * 1000,
-            }),
-          ),
+          text(await waitForEvents(orchestratorUrl, [name], timeoutSeconds * 1000)),
       ),
       tool('list_events', 'List every event emitted so far in this run.', {}, async () =>
         text(await (await fetch(`${orchestratorUrl}/events`)).json()),

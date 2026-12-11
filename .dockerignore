@@ -2,3 +2,5 @@ node_modules
 runs
 .git
 examples
+.env
+.env.*

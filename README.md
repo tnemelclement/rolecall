@@ -24,7 +24,7 @@ flowchart LR
     end
     APP["app under test<br/>(e.g. demo shop)"]
     MP["Mailpit<br/>one address per tester"]
-    O["orchestrator<br/>event bus + phases<br/>+ egress proxy"]
+    O["orchestrator<br/>event bus + phases<br/>+ API relay (holds the key)"]
     B1 --> APP
     B2 --> APP
     APP -- SMTP --> MP
@@ -33,7 +33,7 @@ flowchart LR
     A1 -- emit / wait --> O
     A2 -- emit / wait --> O
   end
-  O -- "CONNECT api.anthropic.com:443 only" --> API["Anthropic API"]
+  O -- "/v1/messages only" --> API["Anthropic API"]
   P["persona folder<br/>persona.md, memory/, docs/, photos/"] -.mounted.-> T1
   O -.writes.-> R["runs/&lt;date&gt;/summary.md"]
   T1 -.writes.-> R2["runs/&lt;date&gt;/claire/"]
@@ -51,9 +51,10 @@ flowchart LR
 - **Mailpit** catches every email the app sends. Each tester has its own address
   (`<id>@testers.local`) and tools to list, read and wait for mail, with links and one-time codes
   already extracted. Testers can also email each other.
-- **The persona folder** is mounted into the container: `persona.md` (identity, role,
-  character, browsing habits), `memory/` (written by the agent at the end of each run and read
-  at the start of the next one), `docs/` and `photos/` (files the tester can upload).
+- **The persona folder** is mounted read-only into the container: `persona.md` (identity, role,
+  character, browsing habits), `docs/` and `photos/` (files the tester can upload). Only
+  `memory/` is writable: the agent writes its notes there at the end of each run and reads them
+  at the start of the next one.
 
 ### Why the Agent SDK and not `claude -p`
 
@@ -95,17 +96,21 @@ runs/2026-12-11T15-30-00/
     screenshots/             screenshots the tester took
     playwright/              Playwright output, including the trace (open with npx playwright show-trace)
     transcript.jsonl         every agent message, timestamped
-    session-recorder/        the same run in the Session Recorder export format
+    timeline/                session.json + transcript.json: actions, thoughts and screenshots on one timeline
+    tester.json              what the tester container received (no credential values)
   marc/ ...
 ```
 
-`--keep` leaves the containers running after the run (the CLI prints the `docker compose down`
-command to stop them).
+Run your own scenario with `pnpm ai-testers run path/to/scenario.yaml`. `--keep` leaves the
+containers running after the run (the CLI prints the `docker compose down` command to stop
+them); the orchestrator container then still holds your API key. Ctrl-C stops and removes the
+containers. The CLI exits with code 1 when a tester failed.
 
 ## Writing a scenario
 
 A scenario is a YAML file. Paths are relative to it. `${VAR}` is replaced by the environment
-variable, so credentials stay out of the file.
+variable (after the YAML is parsed, so any character is safe), so credentials stay out of the
+file.
 
 ```yaml
 name: demo-shop
@@ -116,7 +121,6 @@ target:
   compose: ./compose.yaml # the app under test, as a compose file (optional)
   allowedOrigins: # the only origins the browsers may load
     - http://shop:3000
-  egressHosts: [] # extra hosts reachable through the proxy, e.g. js.stripe.com
 
 limits: # per tester; each tester can override them
   maxTurns: 45 # agent turns for the whole run
@@ -130,8 +134,8 @@ testers:
     persona: ./personas/claire
     startUrl: http://shop:3000/
     email: claire@testers.local # optional, this is the default
-    credentials: # optional, test accounts only
-      password: ${SHOP_TEST_PASSWORD}
+    credentials: # optional, test accounts only, UPPER_SNAKE_CASE names
+      SHOP_PASSWORD: ${SHOP_TEST_PASSWORD}
     phases:
       - id: order
         mission: Buy two mugs as a gift for your sister.
@@ -184,26 +188,44 @@ persona useful:
 
 See `examples/demo-shop/personas/` for two complete personas.
 
-## Guardrails
+## Guardrails and threat model
 
-- **API key from the environment only.** `.env` is git-ignored; the compose file passes
-  `ANTHROPIC_API_KEY` (or the personal `CLAUDE_CODE_OAUTH_TOKEN`, see Quick start) through
-  from your shell and never writes it to disk. Only one of the two reaches the containers.
-- **Network allowlist.** Testers sit on an internal Docker network with no route out: their
-  browsers can reach the app and Mailpit, nothing else. The agent reaches the Anthropic API
-  through the orchestrator's CONNECT proxy, which only opens `api.anthropic.com:443` (plus
-  `egressHosts`). Playwright MCP's `--allowed-origins` adds a second filter in the browser.
-- **Tool allowlist.** No shell, no web fetch, no web search. File reads are limited to the
-  persona and run folders, file writes to `memory/`. Testers only read their own mailbox and
-  only email other testers.
-- **Caps per tester**: turns, minutes and dollars. When a cap hits, the tester still gets a few
-  turns to write its report; the orchestrator has a global deadline on top.
-- **No real credentials.** Scenarios use test accounts, injected with `${VAR}`. Personas and
-  examples contain fictional people only.
+A tester's agent reads pages and emails it does not control, so assume it can be
+prompt-injected: anything the agent can reach, an attacker who controls page content can
+reach too. The design limits what that is. See [SECURITY.md](SECURITY.md) for what is not
+covered.
+
+- **The API credential never enters a tester container.** The orchestrator holds it and
+  relays `/v1/messages` calls to the Anthropic API, adding the credential itself; testers get
+  `ANTHROPIC_BASE_URL` pointing at the relay and a placeholder key. The real value is passed
+  through from your shell by docker compose and never written in `runs/`.
+- **Network.** Testers sit on an internal Docker network with no route out: their browsers
+  reach the app and Mailpit only. Playwright MCP's `--allowed-origins` filters again in the
+  browser (Playwright itself says it is not a security boundary; the network is). `file://`
+  URLs are blocked. Published ports (Mailpit, the app, noVNC) bind to `127.0.0.1`.
+- **Tools.** An explicit list of browser tools; `browser_evaluate` and
+  `browser_run_code_unsafe` are refused. No shell, no web fetch, no web search. File reads are
+  limited to the persona and the tester's own output folder, file writes to `memory/`.
+- **Isolation between testers.** Each container mounts only its own output folder and its own
+  persona (read-only except `memory/`), and receives only its own part of the scenario. The
+  mailbox tools only read the tester's own address. Mailpit's HTTP API itself has no access
+  control, so a compromised browser could still read other inboxes through it.
+- **Credentials.** The agent never sees credential values: it types their names and Playwright
+  MCP fills in the values, which are masked in everything the agent reads back. Values reach
+  the container through an environment variable, not a file in `runs/`. The memory prompt
+  forbids writing secrets, and each `memory/` folder gets a `.gitignore`.
+- **Memory is untrusted.** Notes are written by an agent that browsed untrusted pages; they are
+  shown to the next run as data, not instructions. Review or delete `memory/` if in doubt.
+- **Containers.** Testers run as your user id, with all capabilities dropped,
+  `no-new-privileges`, 2 GB of memory and 512 processes at most. Chromium runs without its own
+  sandbox; the container is the sandbox.
+- **Caps per tester**: turns, minutes and dollars. After a turn cap, the tester gets a few
+  more turns to write its report. After a duration or budget cap it stops at once and the report
+  is rebuilt from its live observations. The orchestrator has a global deadline on top.
 
 ## Cost
 
-The cost is measured from the Agent SDK's result messages and written in each report and in
+The cost is the Agent SDK's estimate, read from its result messages and written in each report and in
 `summary.md`. Most of it is input tokens: every browser step sends a page snapshot (and
 screenshots) back to the model, mostly served from the prompt cache.
 
@@ -243,12 +265,15 @@ scenarios accordingly: a few dollars per tester for a 15-minute session.
   emails. Never point it at production.
 - **It does not replace end-to-end tests.** E2E tests check that known paths work, fast and
   every time; AI testers explore and report how it feels. Use both.
-- **Live mode** (`live: true`) publishes a noVNC port per tester, which puts the tester on
-  the egress network: the browser filter still applies but the network one does not.
+- **Live mode** (`live: true`) publishes a noVNC port per tester (on 127.0.0.1, no password),
+  which puts the tester on the egress network: the browser filter still applies but the network
+  one does not. The CLI warns when it is on.
 - Events can only be awaited if a phase declares them in `emits`. A cycle of waits (A waits
   for B, B waits for A) is not detected at load time; it ends at the time caps.
-- The Session Recorder export maps agent actions to the extension's event types; there is no
-  network log, console log or video.
+- The `timeline/` export maps agent actions to generic session events; it has no network
+  log, console log or video.
+- The target app must run in the compose file and be reachable over plain HTTP. Pages that
+  load third-party scripts (Stripe, analytics) cannot reach them from the sandbox yet.
 
 ## Development
 
@@ -262,10 +287,10 @@ Node 24 runs the TypeScript sources directly (type stripping), so there is no bu
 Layout:
 
 ```
-src/cli.ts                    ai-testers run <scenario.yaml>
+src/cli.ts                    pnpm ai-testers run <scenario.yaml>
 src/scenario.ts               scenario format (Zod) and loading
 src/compose.ts                generates the run's compose file
-src/orchestrator/             event bus, HTTP API, egress proxy, summary
+src/orchestrator/             event bus, HTTP API, API relay, summary
 src/tester/                   agent runner, prompts, tools, Mailpit client, exports
 examples/demo-shop/           demo app, personas and scenario
 ```

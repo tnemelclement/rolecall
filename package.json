@@ -9,9 +9,6 @@
     "node": ">=24"
   },
   "packageManager": "pnpm@10.24.0",
-  "bin": {
-    "ai-testers": "src/cli.ts"
-  },
   "scripts": {
     "ai-testers": "node src/cli.ts",
     "test:demo": "node src/cli.ts run examples/demo-shop/scenario.yaml",

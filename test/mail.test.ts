@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { section } from '../src/orchestrator/summary.ts'
-import { toSessionRecorderEvents } from '../src/tester/export.ts'
+import { toTimelineEvents } from '../src/tester/export.ts'
 import { extractLinks, extractOtp } from '../src/tester/mail.ts'
 
 test('OTP next to a keyword wins over other numbers', () => {
@@ -25,8 +25,8 @@ test('a report section is extracted up to the next heading', () => {
   assert.equal(section(md, /missing/i), '')
 })
 
-test('the timeline maps to Session Recorder events in time order', () => {
-  const events = toSessionRecorderEvents(
+test('the timeline maps to session timeline events in time order', () => {
+  const events = toTimelineEvents(
     'ses',
     [
       {

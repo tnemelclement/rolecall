@@ -7,88 +7,41 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { type CanUseTool, query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
-import type { BusEvent, WaitResult } from '../orchestrator/bus.ts'
+import type { BusEvent } from '../orchestrator/bus.ts'
 import type { TesterResult } from '../orchestrator/summary.ts'
-import { type ResolvedScenario, testerEmail, testerLimits } from '../scenario.ts'
-import { exportSessionRecorder, type TimelineEntry } from './export.ts'
+import { type TesterConfig, testerEmail } from '../scenario.ts'
+import { waitForEvents } from './bus-client.ts'
+import { exportTimeline, type TimelineEntry } from './export.ts'
 import { Mailbox } from './mail.ts'
+import { BLOCKED_BROWSER_TOOLS, isToolAllowed, secretsDotenv } from './policy.ts'
 import { phasePrompt, reportPrompt, systemPrompt } from './prompt.ts'
 import { type Observation, testerTools } from './tools.ts'
 
 /**
  * One tester: plays its phases in a single Agent SDK session (streaming input), waits for the
  * orchestrator to unlock each phase, then writes its report, screenshots and transcript.
+ * Its container mounts only its own output folder (/run-out) and its persona (/persona,
+ * read-only except memory/). It holds no real API credential: the orchestrator relays.
  */
 
-const env = (name: string, fallback?: string): string => {
-  const value = process.env[name] ?? fallback
-  if (value === undefined) throw new Error(`Missing environment variable ${name}`)
-  return value
-}
-
-const testerId = env('TESTER_ID')
-const runDir = env('RUN_DIR', '/run-out')
-const personaDir = env('PERSONA_DIR', '/persona')
-const orchestratorUrl = env('ORCHESTRATOR_URL', 'http://orchestrator:4000')
-const live = process.env.LIVE === '1'
-
-const scenario = JSON.parse(readFileSync(join(runDir, 'scenario.json'), 'utf8')) as ResolvedScenario
-const tester = scenario.testers.find((t) => t.id === testerId)
-if (!tester) throw new Error(`Tester ${testerId} is not in the scenario`)
-const limits = testerLimits(scenario, tester)
-const outDir = join(runDir, testerId)
-const playwrightDir = join(outDir, 'playwright')
+const testerId = process.env.TESTER_ID ?? 'unknown'
+const outDir = process.env.RUN_DIR ?? '/run-out'
+const personaDir = process.env.PERSONA_DIR ?? '/persona'
+const orchestratorUrl = process.env.ORCHESTRATOR_URL ?? 'http://orchestrator:4000'
 const memoryDir = join(personaDir, 'memory')
+const playwrightDir = join(outDir, 'playwright')
 const shotsDir = join(outDir, 'screenshots')
-mkdirSync(playwrightDir, { recursive: true })
-mkdirSync(shotsDir, { recursive: true })
-mkdirSync(memoryDir, { recursive: true })
+const transcriptFile = join(outDir, 'transcript.jsonl')
+const secretsFile = '/tmp/ai-testers-secrets.env'
 
 const startedAt = Date.now()
 const elapsed = () => Date.now() - startedAt
 const timeline: TimelineEntry[] = []
 const observations: Observation[] = []
-const transcriptFile = join(outDir, 'transcript.jsonl')
 
-const mailbox = new Mailbox(env('MAILPIT_URL', 'http://mailpit:8025'), testerEmail(tester))
-const peers = Object.fromEntries(
-  scenario.testers.filter((t) => t.id !== testerId).map((t) => [t.id, testerEmail(t)]),
-)
-const listFiles = (dir: string) =>
-  existsSync(dir)
-    ? readdirSync(dir)
-        .filter((f) => !f.startsWith('.'))
-        .map((f) => join(dir, f))
-    : []
-const memoryFile = join(memoryDir, 'notes.md')
-
-const post = (path: string, payload: unknown) =>
-  fetch(`${orchestratorUrl}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-
-const inside = (path: unknown, dir: string) =>
-  typeof path === 'string' && (resolve(path) === dir || resolve(path).startsWith(`${dir}/`))
-
-/** Browser and tester tools are free; files: read in the persona and run folders, write memory only. */
-const canUseTool: CanUseTool = async (name, input) => {
-  if (name.startsWith('mcp__playwright__') || name.startsWith('mcp__tester__'))
-    return { behavior: 'allow', updatedInput: input }
-  const path = input.file_path ?? input.path ?? personaDir
-  if (['Read', 'Glob', 'Grep'].includes(name) && (inside(path, personaDir) || inside(path, outDir)))
-    return { behavior: 'allow', updatedInput: input }
-  if (['Write', 'Edit'].includes(name) && inside(path, memoryDir))
-    return { behavior: 'allow', updatedInput: input }
-  return { behavior: 'deny', message: `${name} is not allowed for testers here` }
-}
-
-// --- Conversation driving: the generator feeds one message per phase, the loop below answers.
-let turnDone: (() => void) | undefined
-const nextResult = () => new Promise<void>((r) => (turnDone = r))
+let config: TesterConfig | undefined
 let status: TesterResult['status'] = 'completed'
 let failure: string | undefined
 let turns = 0
@@ -99,14 +52,37 @@ const phases: TesterResult['phases'] = []
 const abort = new AbortController()
 const stopped = () => status !== 'completed' || abort.signal.aborted
 
+const listFiles = (dir: string) =>
+  existsSync(dir)
+    ? readdirSync(dir)
+        .filter((f) => !f.startsWith('.'))
+        .map((f) => join(dir, f))
+    : []
+
+const post = (path: string, payload: unknown) =>
+  fetch(`${orchestratorUrl}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+
+const canUseTool: CanUseTool = async (name, input) =>
+  isToolAllowed(name, input, { persona: personaDir, out: outDir, memory: memoryDir })
+    ? { behavior: 'allow', updatedInput: input }
+    : { behavior: 'deny', message: `${name} is not allowed for testers` }
+
+// --- Conversation driving: the generator feeds one message per phase, the loop below answers.
+let turnDone: (() => void) | undefined
+const nextResult = () => new Promise<void>((r) => (turnDone = r))
+
 const userMessage = (text: string): SDKUserMessage => ({
   type: 'user',
   message: { role: 'user', content: text },
   parent_tool_use_id: null,
 })
 
-async function* conversation(): AsyncGenerator<SDKUserMessage> {
-  for (const phase of tester?.phases ?? []) {
+async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
+  for (const phase of c.tester.phases) {
     if (stopped()) {
       phases.push({ id: phase.id, state: 'skipped' })
       continue
@@ -114,9 +90,8 @@ async function* conversation(): AsyncGenerator<SDKUserMessage> {
     let events: BusEvent[] = []
     if (phase.waitFor.length) {
       await post(`/testers/${testerId}/phase`, { phase: phase.id, state: 'waiting' })
-      const remaining = limits.maxMinutes * 60_000 - elapsed()
-      const res = await post('/wait', { names: phase.waitFor, timeoutMs: Math.max(remaining, 1) })
-      const wait = (await res.json()) as WaitResult
+      const remaining = Math.max(c.limits.maxMinutes * 60_000 - elapsed(), 1)
+      const wait = await waitForEvents(orchestratorUrl, phase.waitFor, remaining)
       if (!wait.ok) {
         const note = `${wait.reason}: ${wait.missing.join(', ')}`
         phases.push({ id: phase.id, state: `skipped (${note})` })
@@ -134,31 +109,45 @@ async function* conversation(): AsyncGenerator<SDKUserMessage> {
   }
   if (abort.signal.aborted) return
   reportFrom = turns
-  yield userMessage(reportPrompt(memoryDir, scenario.language))
+  yield userMessage(reportPrompt(memoryDir, c.language))
   await nextResult()
 }
 
 async function main(): Promise<void> {
+  const c = JSON.parse(readFileSync(join(outDir, 'tester.json'), 'utf8')) as TesterConfig
+  config = c
+  mkdirSync(playwrightDir, { recursive: true })
+  mkdirSync(shotsDir, { recursive: true })
+  // The notes are written by the agent: never commit them, wherever the persona folder lives.
+  writeFileSync(join(memoryDir, '.gitignore'), '*\n')
+
+  const secrets = JSON.parse(process.env.TESTER_SECRETS || '{}') as Record<string, string>
+  writeFileSync(secretsFile, secretsDotenv(secrets), { mode: 0o600 })
+
+  const mailbox = new Mailbox(
+    process.env.MAILPIT_URL ?? 'http://mailpit:8025',
+    testerEmail(c.tester),
+  )
+  const memoryFile = join(memoryDir, 'notes.md')
   const prompt = systemPrompt({
-    scenario,
-    tester: tester as NonNullable<typeof tester>,
+    config: c,
     persona: readFileSync(join(personaDir, 'persona.md'), 'utf8'),
     memory: existsSync(memoryFile) ? readFileSync(memoryFile, 'utf8') : '',
     files: [...listFiles(join(personaDir, 'docs')), ...listFiles(join(personaDir, 'photos'))],
     email: mailbox.address,
-    peers,
+    peers: c.peers,
   })
   const deadline = setTimeout(() => {
     status = 'capped'
-    failure = `duration cap of ${limits.maxMinutes} min reached`
+    failure = `duration cap of ${c.limits.maxMinutes} min reached`
     abort.abort()
-  }, limits.maxMinutes * 60_000)
+  }, c.limits.maxMinutes * 60_000)
 
-  // Same environment minus the proxy and the credentials: the browser has no use for either.
+  // The browser gets neither credentials nor secrets in its environment.
   const browserEnv = Object.fromEntries(
     Object.entries(process.env).filter(
       (e): e is [string, string] =>
-        e[1] !== undefined && !/^(https?_proxy|no_proxy|anthropic_|claude_code_oauth)/i.test(e[0]),
+        e[1] !== undefined && !/^(anthropic_|claude_code_oauth|tester_secrets)/i.test(e[0]),
     ),
   )
   const playwrightArgs = [
@@ -169,38 +158,34 @@ async function main(): Promise<void> {
     // Trace tools (browser_start_tracing / stop) and a session log in the output folder.
     '--caps=devtools',
     '--save-session',
-    // The container only holds the persona and run folders; uploads come from /persona.
-    '--allow-unrestricted-file-access',
+    `--secrets=${secretsFile}`,
     `--output-dir=${playwrightDir}`,
-    `--allowed-origins=${scenario.target.allowedOrigins.join(';')}`,
+    `--allowed-origins=${c.allowedOrigins.join(';')}`,
     '--viewport-size=1280x800',
-    ...(live ? [] : ['--headless']),
+    ...(c.live ? [] : ['--headless']),
   ]
   const q = query({
-    prompt: conversation(),
+    prompt: conversation(c),
     options: {
-      model: scenario.model,
+      model: c.model,
       systemPrompt: prompt,
-      // Relative screenshot filenames land straight in screenshots/.
+      // Relative screenshot filenames land straight in screenshots/; uploads come from /persona.
       cwd: shotsDir,
       additionalDirectories: [personaDir],
       settingSources: [],
       tools: ['Read', 'Write', 'Edit', 'Glob'],
+      disallowedTools: BLOCKED_BROWSER_TOOLS,
       canUseTool,
-      maxBudgetUsd: limits.maxBudgetUsd,
+      maxBudgetUsd: c.limits.maxBudgetUsd,
       abortController: abort,
       mcpServers: {
-        // The browser must not go through the egress proxy: it only talks to the sandbox.
-        playwright: {
-          command: 'node',
-          args: playwrightArgs,
-          env: browserEnv,
-        },
+        playwright: { command: 'node', args: playwrightArgs, env: browserEnv },
         tester: testerTools({
           testerId,
           orchestratorUrl,
           mailbox,
-          peers,
+          peers: c.peers,
+          emits: [...new Set(c.tester.phases.flatMap((p) => p.emits))],
           observations,
           startedAt,
         }),
@@ -221,12 +206,12 @@ async function main(): Promise<void> {
           if (block.type === 'tool_use')
             timeline.push({ t: elapsed(), kind: 'tool', tool: block.name, input: block.input })
         }
-        // The report gets a few turns of its own, even after a cap.
-        const cap = reportFrom === undefined ? limits.maxTurns : reportFrom + 8
+        // The report gets a few turns of its own after a turn cap.
+        const cap = reportFrom === undefined ? c.limits.maxTurns : reportFrom + 8
         if (turns >= cap && (status === 'completed' || reportFrom !== undefined)) {
           if (status === 'completed') {
             status = 'capped'
-            failure = `turn cap of ${limits.maxTurns} reached`
+            failure = `turn cap of ${c.limits.maxTurns} reached`
           }
           await q.interrupt()
         }
@@ -249,7 +234,6 @@ async function main(): Promise<void> {
   } finally {
     clearTimeout(deadline)
   }
-  finish()
 }
 
 function finish(): void {
@@ -271,30 +255,31 @@ function finish(): void {
   const log = observations.length
     ? `\n## Observation log\n\n${observations.map((o) => `- [${Math.round(o.at / 1000)}s] **${o.kind}**: ${o.text}`).join('\n')}\n`
     : ''
-  writeFileSync(join(outDir, 'report.md'), `${header}\n${report.trim()}\n${log}`)
-
-  // Screenshots out of the Playwright output folder, in shooting order.
-  for (const file of listFiles(playwrightDir).filter((f) => /\.(png|jpe?g)$/i.test(f)))
-    cpSync(file, join(shotsDir, file.split('/').pop() as string))
-
-  exportSessionRecorder({
-    outDir,
-    testerId,
-    startUrl: tester?.startUrl ?? '',
-    startedAt,
-    durationMs,
-    timeline,
-    observations,
-  })
-
+  try {
+    writeFileSync(join(outDir, 'report.md'), `${header}\n${report.trim()}\n${log}`)
+    for (const file of listFiles(playwrightDir).filter((f) => /\.(png|jpe?g)$/i.test(f)))
+      cpSync(file, join(shotsDir, file.split('/').pop() as string))
+    exportTimeline({
+      outDir,
+      testerId,
+      startUrl: config?.tester.startUrl ?? '',
+      startedAt,
+      durationMs,
+      timeline,
+      observations,
+    })
+  } catch (error) {
+    console.error(`[${testerId}] could not write the outputs`, error)
+  }
   const result: TesterResult = { status, costUsd, turns, durationMs, phases, error: failure }
   post(`/testers/${testerId}/done`, result)
     .catch((error) => console.error(`[${testerId}] could not reach the orchestrator`, error))
     .finally(() => process.exit(status === 'failed' ? 1 : 0))
 }
 
-main().catch((error) => {
-  status = 'failed'
-  failure = String(error)
-  finish()
-})
+main()
+  .catch((error: unknown) => {
+    status = 'failed'
+    failure = String(error)
+  })
+  .finally(finish)

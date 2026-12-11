@@ -35,8 +35,6 @@ testers:
   - id: marc
     persona: ./personas/marc
     startUrl: http://shop:3000/admin
-    credentials:
-      backOfficeEmail: marc@testers.local
     phases:
       - id: process-order
         waitFor: [order.placed]

@@ -22,11 +22,12 @@ const mmss = (ms: number) => {
 }
 
 /**
- * Maps the tester's timeline to Session Recorder events (the Chrome extension's export format),
- * so the existing analysis of human test sessions works on AI runs too. The persona's spoken
- * thoughts become voice segments; browser tool calls become clicks, inputs and navigations.
+ * Maps the tester's timeline to a session timeline (session.json + transcript.json), shaped like
+ * the exports of browser session recorders, so tools that analyse recorded human test sessions
+ * can read AI runs too. The persona's spoken thoughts become voice segments; browser tool calls
+ * become clicks, inputs and navigations.
  */
-export function toSessionRecorderEvents(
+export function toTimelineEvents(
   sessionId: string,
   timeline: TimelineEntry[],
   observations: Observation[],
@@ -80,7 +81,7 @@ export function toSessionRecorderEvents(
   return events.sort((a, b) => a.t - b.t)
 }
 
-export function exportSessionRecorder(input: {
+export function exportTimeline(input: {
   outDir: string
   testerId: string
   startUrl: string
@@ -89,7 +90,7 @@ export function exportSessionRecorder(input: {
   timeline: TimelineEntry[]
   observations: Observation[]
 }): void {
-  const dir = join(input.outDir, 'session-recorder')
+  const dir = join(input.outDir, 'timeline')
   const shotsDir = join(dir, 'screenshots')
   mkdirSync(shotsDir, { recursive: true })
   const sourceShots = join(input.outDir, 'screenshots')
@@ -107,12 +108,7 @@ export function exportSessionRecorder(input: {
     return asset
   }
   const sessionId = `ses_ai_${input.testerId}_${input.startedAt}`
-  const events = toSessionRecorderEvents(
-    sessionId,
-    input.timeline,
-    input.observations,
-    screenshotAsset,
-  )
+  const events = toTimelineEvents(sessionId, input.timeline, input.observations, screenshotAsset)
   const counts: Record<string, number> = {}
   for (const e of events) counts[e.type] = (counts[e.type] ?? 0) + 1
   const session = {

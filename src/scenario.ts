@@ -32,8 +32,16 @@ const tester = z.object({
   startUrl: z.url(),
   /** Mailbox address; defaults to <id>@testers.local. */
   email: z.email().optional(),
-  /** Test-only credentials given to the agent. Use ${ENV_VAR} to keep them out of the repo. */
-  credentials: z.record(z.string(), z.string()).default({}),
+  /**
+   * Test-only credentials. Use ${ENV_VAR} to keep them out of the repo. The agent only sees the
+   * names: it types a name and the browser fills in the value (Playwright MCP secrets).
+   */
+  credentials: z
+    .record(
+      z.string().regex(/^[A-Z][A-Z0-9_]*$/, 'credential names are UPPER_SNAKE_CASE'),
+      z.string(),
+    )
+    .default({}),
   limits: limits.partial().default({}),
   phases: z.array(phase).min(1),
 })
@@ -49,8 +57,6 @@ export const scenarioSchema = z.object({
     compose: z.string().optional(),
     /** Origins the browsers may load (everything else is blocked). */
     allowedOrigins: z.array(z.url()).min(1),
-    /** Extra hosts the testers may reach through the egress proxy (e.g. js.stripe.com). */
-    egressHosts: z.array(z.string()).default([]),
   }),
   limits: limits.default({ maxTurns: 60, maxMinutes: 20, maxBudgetUsd: 3 }),
   /** Expose a noVNC port per tester to watch the browsers live (relaxes network isolation). */
@@ -66,17 +72,25 @@ export type Limits = z.infer<typeof limits>
 /** Scenario after loading: absolute paths, interpolated secrets, resolved defaults. */
 export type ResolvedScenario = Scenario & { file: string; dir: string }
 
-/** Replaces ${VAR} with the environment value; fails loudly when a variable is missing. */
-export function interpolate(text: string, env: NodeJS.ProcessEnv): string {
-  return text.replace(/\$\{([A-Z0-9_]+)\}/g, (_, name: string) => {
-    const value = env[name]
-    if (value === undefined) throw new Error(`Scenario uses \${${name}} but it is not set`)
-    return value
-  })
+/**
+ * Replaces ${VAR} in every string of the parsed YAML. Done after parsing, so a value holding
+ * `#`, `: ` or a newline cannot change the structure of the scenario.
+ */
+export function interpolate(value: unknown, env: NodeJS.ProcessEnv): unknown {
+  if (typeof value === 'string')
+    return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_, name: string) => {
+      const v = env[name]
+      if (v === undefined) throw new Error(`Scenario uses \${${name}} but it is not set`)
+      return v
+    })
+  if (Array.isArray(value)) return value.map((v) => interpolate(v, env))
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, interpolate(v, env)]))
+  return value
 }
 
 export function parseScenario(yamlText: string, env: NodeJS.ProcessEnv = process.env): Scenario {
-  const scenario = scenarioSchema.parse(parse(interpolate(yamlText, env)))
+  const scenario = scenarioSchema.parse(interpolate(parse(yamlText), env))
   const ids = new Set<string>()
   const emitted = new Set<string>()
   for (const t of scenario.testers) {
@@ -111,4 +125,43 @@ export function testerEmail(t: Tester): string {
 
 export function testerLimits(s: Scenario, t: Tester): Limits {
   return { ...s.limits, ...t.limits }
+}
+
+/** The scenario as written to disk and shared with containers: credential values removed. */
+export function withoutSecrets<T extends Scenario>(s: T): T {
+  return {
+    ...s,
+    testers: s.testers.map((t) => ({
+      ...t,
+      credentials: Object.fromEntries(Object.keys(t.credentials).map((k) => [k, '<secret>'])),
+    })),
+  }
+}
+
+/** What one tester container receives (its own folder): no other tester, no credential value. */
+export type TesterConfig = {
+  name: string
+  language: string
+  model: string
+  allowedOrigins: string[]
+  live: boolean
+  limits: Limits
+  tester: Tester
+  peers: Record<string, string>
+}
+
+export function testerConfig(s: Scenario, t: Tester): TesterConfig {
+  const safe = withoutSecrets(s).testers.find((x) => x.id === t.id) as Tester
+  return {
+    name: s.name,
+    language: s.language,
+    model: s.model,
+    allowedOrigins: s.target.allowedOrigins,
+    live: s.live,
+    limits: testerLimits(s, t),
+    tester: safe,
+    peers: Object.fromEntries(
+      s.testers.filter((x) => x.id !== t.id).map((x) => [x.id, testerEmail(x)]),
+    ),
+  }
 }
