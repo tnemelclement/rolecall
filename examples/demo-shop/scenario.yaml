@@ -9,6 +9,12 @@ target:
   compose: ./compose.yaml
   allowedOrigins:
     - http://shop:3000
+  # Checkpoints: the shop's state (orders, sessions) at the end of each passed phase, put back
+  # by `pnpm ai-testers resume`. The restore URL gets what the snapshot URL returned.
+  snapshot:
+    - url: http://shop:3000/__test/snapshot
+  restore:
+    - url: http://shop:3000/__test/restore
 
 limits: # per tester
   maxTurns: 45

@@ -59,7 +59,17 @@ export function section(markdown: string, title: RegExp): string {
 
 const minutes = (ms: number) => `${(ms / 60_000).toFixed(1)} min`
 
+/** Set on a run made by `ai-testers resume`. */
+export type ResumedFrom = {
+  run: string
+  checkpoint: string
+  target: string
+  only: boolean
+  priorCostUsd: number
+}
+
 export function renderSummary(input: {
+  resumedFrom?: ResumedFrom
   scenario: ResolvedScenario
   startedAt: Date
   endedAt: Date
@@ -77,6 +87,11 @@ export function renderSummary(input: {
     `- Duration: ${minutes(input.endedAt.getTime() - input.startedAt.getTime())}`,
     `- Model: ${scenario.model}`,
     `- Total cost: $${total.toFixed(2)}${scenario.run.maxBudgetUsd ? ` (run budget $${scenario.run.maxBudgetUsd})` : ''}`,
+    ...(input.resumedFrom
+      ? [
+          `- Resumed from: run ${input.resumedFrom.run}, checkpoint ${input.resumedFrom.checkpoint}, ${input.resumedFrom.only ? 'replaying only' : 'starting at'} ${input.resumedFrom.target} (the original run had spent $${input.resumedFrom.priorCostUsd.toFixed(2)} up to that checkpoint)`,
+        ]
+      : []),
     `- Result: ${runFailed([...results.values()]) || results.size < scenario.testers.length ? 'FAILED' : 'passed'}`,
     `- End: ${input.reason}`,
     '',
@@ -128,6 +143,7 @@ export function renderSummary(input: {
 }
 
 export function writeSummary(input: {
+  resumedFrom?: ResumedFrom
   runDir: string
   scenario: ResolvedScenario
   startedAt: Date
@@ -151,6 +167,7 @@ export function writeSummary(input: {
         startedAt: input.startedAt,
         endedAt,
         reason: input.reason,
+        ...(input.resumedFrom ? { resumedFrom: input.resumedFrom } : {}),
         results: Object.fromEntries(input.results),
         events: input.events,
         phases: input.phaseLog,

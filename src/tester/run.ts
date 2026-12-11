@@ -5,11 +5,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
 import { type CanUseTool, query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { phasePlan } from '../checkpoint.ts'
 import type { BusEvent, WantedEvent } from '../orchestrator/bus.ts'
 import { type PhaseResult, phaseVerdict, type TesterResult } from '../orchestrator/summary.ts'
 import { type Phase, type TesterConfig, testerEmail } from '../scenario.ts'
@@ -43,6 +45,9 @@ const transcriptFile = join(outDir, 'transcript.jsonl')
 const secretsFile = '/tmp/ai-testers-secrets.env'
 const playwrightConfig = '/tmp/ai-testers-playwright.json'
 const framesDir = '/tmp/ai-testers-frames'
+/** Browser state and summary for checkpoints (session cookies: 0600, hidden from the agent). */
+const stateDir = join(outDir, 'state')
+const resumeState = join(outDir, 'resume', 'storage-state.json')
 const screencast = process.env.AIT_SCREENCAST !== '0'
 
 // run.startPaused: everything is up, nothing runs (or spends) until Start is clicked.
@@ -77,6 +82,29 @@ function stop(as: TesterResult['status'], why: string): void {
   interrupt?.().catch(() => {})
   // An interrupt waits for the call in progress; give it 30 s, then cut.
   setTimeout(() => abort.abort(), 30_000).unref()
+}
+
+/** Asks browser-state.ts (inside the MCP server) for the cookies, localStorage and URL. */
+async function saveBrowserState(): Promise<void> {
+  const file = join(stateDir, 'state.json')
+  const asked = Date.now()
+  writeFileSync(join(stateDir, 'request'), '')
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setTimeout(r, 200))
+    if (existsSync(file) && statSync(file).mtimeMs >= asked - 1000) return
+  }
+  // No page open yet (or the MCP server is gone): the checkpoint has no browser for this tester.
+  rmSync(join(stateDir, 'request'), { force: true })
+}
+
+/** What the tester did and learnt, phase by phase: put back in its prompt on a resume. */
+const summaries: string[] = []
+function writeSummary(phase: string, outcome: string, since: number): void {
+  const notes = observations.filter((o) => o.at >= since).map((o) => `- ${o.kind}: ${o.text}`)
+  summaries.push(
+    `### Phase ${phase} (${outcome})\n\n${lastText.trim()}${notes.length ? `\n\nNoted:\n${notes.join('\n')}` : ''}`,
+  )
+  writeFileSync(join(stateDir, 'summary.md'), `${summaries.join('\n\n')}\n`, { mode: 0o600 })
 }
 
 const listFiles = (dir: string) =>
@@ -158,7 +186,19 @@ const userMessage = (text: string): SDKUserMessage => ({
 })
 
 async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
+  const plan = phasePlan(c.tester.phases, c.resume)
+  let played = 0
   for (const phase of c.tester.phases) {
+    if (plan.get(phase.id) === 'restored') {
+      const before = c.resume?.passed.find((p) => p.id === phase.id)
+      phases.push({ ...before, id: phase.id, state: 'restored' })
+      continue
+    }
+    if (plan.get(phase.id) === 'skip') {
+      phases.push({ id: phase.id, state: 'skipped (not replayed)' })
+      await phaseState({ phase: phase.id, state: 'skipped', note: 'not replayed (--only)' })
+      continue
+    }
     if (stopped()) {
       phases.push({ id: phase.id, state: 'skipped' })
       continue
@@ -195,6 +235,8 @@ async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
     await phaseState({ phase: phase.id, state: 'running' })
     timeline.push({ t: elapsed(), kind: 'marker', text: `Phase ${phase.id}` })
     current = { phase, results: [] }
+    played++
+    const since = elapsed()
     yield userMessage(phasePrompt(phase, events))
     await nextResult()
     const result: PhaseResult = {
@@ -204,10 +246,15 @@ async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
     }
     current = undefined
     phases.push(result)
-    const done = await phaseState({ ...result, phase: phase.id, state: 'done' })
+    // A passed phase gets a checkpoint: the browser state first, the orchestrator does the rest.
+    const checkpoint = result.state === 'done' && (result.verdict ?? 'passed') === 'passed'
+    writeSummary(phase.id, result.verdict ?? result.state, since)
+    if (checkpoint) await saveBrowserState()
+    const done = await phaseState({ ...result, phase: phase.id, state: 'done', checkpoint })
     if (!done.ok) result.state += ` (teardown failed: ${done.error})`
   }
-  if (abort.signal.aborted || noReport) return
+  // Nothing played (a resume with nothing left for this tester): no report, no model call.
+  if (abort.signal.aborted || noReport || !played) return
   reportFrom = turns
   yield userMessage(reportPrompt(memoryDir, c.language))
   await nextResult()
@@ -216,6 +263,17 @@ async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
 async function main(): Promise<void> {
   const c = JSON.parse(readFileSync(join(outDir, 'tester.json'), 'utf8')) as TesterConfig
   config = c
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  if (c.resume) {
+    if (c.resume.summary) summaries.push(c.resume.summary.trim())
+    // The keys this tester emitted before the checkpoint, for its sameKeyAs waits.
+    for (const e of await orchestrator.call<BusEvent[]>('/events'))
+      if (e.from === testerId && e.key) emittedKeys.set(e.name, e.key)
+    if (![...phasePlan(c.tester.phases, c.resume).values()].includes('play')) {
+      for await (const _ of conversation(c));
+      return
+    }
+  }
   mkdirSync(playwrightDir, { recursive: true })
   mkdirSync(shotsDir, { recursive: true })
   // Playwright MCP only uploads from its roots (the working folder): copy the persona's files
@@ -248,7 +306,8 @@ async function main(): Promise<void> {
   const prompt = systemPrompt({
     config: c,
     persona: readFileSync(join(personaDir, 'persona.md'), 'utf8'),
-    memory: existsSync(memoryFile) ? readFileSync(memoryFile, 'utf8') : '',
+    // A resume gets the notes as they were at the checkpoint.
+    memory: c.resume?.memory ?? (existsSync(memoryFile) ? readFileSync(memoryFile, 'utf8') : ''),
     files: listFiles(uploadsDir),
     email: mailbox.address,
     peers: c.peers,
@@ -280,9 +339,15 @@ async function main(): Promise<void> {
       ? [`--proxy-server=${c.proxy.server}`, `--proxy-bypass=${c.proxy.bypass.join(',')}`]
       : []),
     ...(c.live ? [] : ['--headless']),
-    // The dashboard's live view: a CDP screencast, headless or not, inside the same filters.
-    ...(screencast ? [`--init-page=${join(import.meta.dirname, 'screencast.ts')}`] : []),
+    // A resume: the cookies and localStorage of the checkpoint.
+    ...(existsSync(resumeState) ? [`--storage-state=${resumeState}`] : []),
+    // Last (it takes several paths): the checkpoints' browser state, and the dashboard's live
+    // view (a CDP screencast, headless or not, inside the same filters).
+    '--init-page',
+    join(import.meta.dirname, 'browser-state.ts'),
+    ...(screencast ? [join(import.meta.dirname, 'screencast.ts')] : []),
   ]
+  browserEnv.AIT_STATE_DIR = stateDir
   if (screencast) browserEnv.AIT_FRAMES_DIR = framesDir
   const q = query({
     prompt: conversation(c),
@@ -395,7 +460,7 @@ function finish(): void {
   const durationMs = elapsed()
   const report = lastText.includes('## Bugs')
     ? lastText
-    : `## Run\n\nThe tester stopped before writing its report (${failure ?? 'unknown reason'}).\n\n## Bugs\n\n${
+    : `## Run\n\n${phases.some((p) => !/^(restored|skipped)/.test(p.state)) ? `The tester stopped before writing its report (${failure ?? 'unknown reason'}).` : 'Nothing to play in this resumed run: its phases were restored from the checkpoint or not replayed.'}\n\n## Bugs\n\n${
         observations
           .filter((o) => o.kind === 'bug')
           .map((o) => `- ${o.text}`)

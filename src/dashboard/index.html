@@ -96,7 +96,11 @@ main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 14px; pa
 .k-bug .x { color: var(--red); } .k-ux .x { color: var(--amber); } .k-feeling .x { color: var(--violet); }
 .k-phase .x { color: var(--cyan); font-weight: 600; }
 
-aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-row: 2 / span 2; grid-column: 2; }
+/* span 2 from the mosaic's row, wherever that is: row 1 when the banner is hidden. */
+/* The side panel's extra height goes to the feeds' row, not between the mosaic and the feeds. */
+main { grid-template-rows: auto 1fr; }
+main:has(> .banner:not([hidden])) { grid-template-rows: auto auto 1fr; }
+aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-row: span 2; grid-column: 2; }
 .tl { max-height: 420px; }
 .ph-row { padding: 6px 12px 4px; }
 .ph-row .who { font-size: 12px; margin-bottom: 4px; }
@@ -109,6 +113,13 @@ aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-ro
 .chip.notjudged { color: var(--amber); border-color: #5a4320; }
 .chip.done { color: var(--text); }
 .chip.skipped { text-decoration: line-through; }
+.chip.restored { color: var(--muted); border-style: dashed; }
+.chip .ck { margin-left: 4px; }
+.resume-btn { font: inherit; font-size: 10.5px; margin-left: 4px; padding: 1px 6px; border-radius: 4px; cursor: pointer;
+  background: var(--panel2); color: var(--cyan); border: 1px solid #1e4a5e; }
+.resume-btn:hover { background: #0f2a36; }
+.resume-btn:disabled { opacity: .5; cursor: default; }
+.ev .ckpt { color: var(--cyan); }
 .ev { display: grid; grid-template-columns: 52px 1fr; gap: 6px; padding: 3px 12px; font-size: 12px; }
 .ev .t { font-family: var(--mono); color: var(--dim); font-size: 11px; }
 .ev .bus { color: var(--violet); font-family: var(--mono); }
@@ -145,7 +156,7 @@ aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-ro
 .runs tr.click { cursor: pointer; } .runs tr.click:hover td { background: var(--panel2); }
 
 @media (max-width: 1100px) {
-  main { grid-template-columns: 1fr; }
+  main, main:has(> .banner:not([hidden])) { grid-template-columns: 1fr; grid-template-rows: none; }
   aside { grid-column: 1; grid-row: auto; }
   .mosaic, .feeds { grid-template-columns: 1fr; }
   .run-desc, .brand { display: none; }
@@ -226,7 +237,7 @@ function reduce(list) {
     s.now = e.at
     switch (e.type) {
       case 'run': {
-        s.run = e.scenario; s.t0 = e.startedAt || e.at; s.runId = e.runId
+        s.run = e.scenario; s.t0 = e.startedAt || e.at; s.runId = e.runId; s.resumedFrom = e.resumedFrom
         for (const t of e.scenario.testers || []) {
           const x = T(t.id); x.persona = t.persona || t.id; x.email = t.email
           x.maxBudgetUsd = t.maxBudgetUsd; x.plan = t.phases || []
@@ -236,7 +247,7 @@ function reduce(list) {
       }
       case 'phase': {
         const x = T(e.tester); const prev = x.phases[e.phase]
-        x.phases[e.phase] = { state: e.state, verdict: e.verdict || prev?.verdict, note: e.note }
+        x.phases[e.phase] = { ...prev, state: e.state, verdict: e.verdict || prev?.verdict, note: e.note }
         x.phase = e.phase; x.state = e.state
         if (e.state === 'starting' && prev?.state === 'waiting') {
           const wanted = (x.plan.find((p) => p.id === e.phase)?.waitFor || []).map((w) => w.event)
@@ -250,6 +261,8 @@ function reduce(list) {
         } else if (e.state === 'done') {
           s.timeline.push({ at: e.at, kind: e.verdict === 'failed' ? 'fail' : 'end',
             text: `${e.tester}/${e.phase} done${e.verdict ? `: ${e.verdict}` : ''}` })
+        } else if (e.state === 'restored') {
+          s.timeline.push({ at: e.at, kind: 'ckpt', text: `${e.tester}/${e.phase} restored from the checkpoint` })
         } else if (e.state === 'skipped') {
           s.timeline.push({ at: e.at, kind: 'fail', text: `${e.tester}/${e.phase} skipped${e.note ? ` (${e.note})` : ''}` })
         }
@@ -257,7 +270,14 @@ function reduce(list) {
       }
       case 'bus': {
         const b = e.event
-        s.timeline.push({ at: e.at, kind: 'bus', text: `${b.name}${b.key ? ` #${b.key}` : ''} from ${b.from}` })
+        s.timeline.push({ at: e.at, kind: 'bus', text: `${b.name}${b.key ? ` #${b.key}` : ''} from ${b.from}${e.replayed ? ' (replayed)' : ''}` })
+        break
+      }
+      case 'checkpoint': {
+        const x = T(e.tester)
+        x.phases[e.phase] = { ...x.phases[e.phase], checkpoint: e.ok }
+        s.timeline.push({ at: e.at, kind: e.ok ? 'ckpt' : 'fail',
+          text: e.ok ? `checkpoint after ${e.tester}/${e.phase}` : `checkpoint after ${e.tester}/${e.phase} failed: ${e.error}` })
         break
       }
       case 'feed': {
@@ -448,7 +468,11 @@ function render() {
   } else if (s.end) {
     layout.banner.hidden = false
     layout.banner.replaceChildren(h('b', {}, 'Run finished: '), s.end.reason || '',
-      mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm ai-testers dashboard' : '')
+      mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm ai-testers dashboard' : '',
+      resumeNote(s))
+  } else if (s.resumedFrom) {
+    layout.banner.hidden = false
+    layout.banner.replaceChildren(resumeNote(s))
   } else layout.banner.hidden = true
 
   layout.mosaic.replaceChildren(...s.order.map((id) => tile(s.testers[id], s)))
@@ -472,14 +496,21 @@ function render() {
     return h('div', { class: 'ph-row' }, h('div', { class: 'who' }, splitPersona(x.persona).name),
       h('div', { class: 'chips' }, (x.plan || []).map((p) => {
         const st = x.phases[p.id]
-        const label = st ? (st.verdict || String(st.state).split(' ')[0]) : 'pending'
-        return h('span', { class: `chip ${chipClass(st)}`, title: [p.mission, ...(p.expect || []).map((e) => `✓ ${e}`)].join('\n') },
-          `${p.id} · ${label}`)
+        const label = st ? (st.state === 'restored' ? 'restored' : st.verdict || String(st.state).split(' ')[0]) : 'pending'
+        const from = `${id}/${p.id}`
+        const canResume = mode === 'replay' && events.some((e) => e.type === 'end') && resumeInfo?.canResume && resumeInfo.resumable.includes(from)
+        return h('span', { class: `chip ${st?.state === 'restored' ? 'restored' : chipClass(st)}`,
+          title: [p.mission, ...(p.expect || []).map((e) => `✓ ${e}`), st?.checkpoint ? '💾 checkpoint saved after this phase' : ''].filter(Boolean).join('\n') },
+          `${p.id} · ${label}`, st?.checkpoint ? h('span', { class: 'ck', title: 'checkpoint saved after this phase' }, '💾') : null,
+          canResume ? h('button', { class: 'resume-btn', title: `New run that starts at ${from}, from the checkpoint before it`,
+            onclick: (ev) => resumeFrom(ev, from, false) }, 'Reprendre d\'ici') : null,
+          canResume ? h('button', { class: 'resume-btn', title: `Replay ${from} only, then stop (to check a fix)`,
+            onclick: (ev) => resumeFrom(ev, from, true) }, 'Rejouer seule') : null)
       })))
   })
   const evs = s.timeline.map((e) => h('div', { class: 'ev' }, h('span', { class: 't' }, clock(e.at - s.t0)),
-    h('span', { class: e.kind === 'bus' ? 'bus' : e.kind === 'rdv' ? 'rdv' : e.kind === 'fail' ? 'fail' : '' },
-      e.kind === 'bus' ? `⚡ ${e.text}` : e.kind === 'rdv' ? `🔓 ${e.text}` : e.text)))
+    h('span', { class: e.kind === 'bus' ? 'bus' : e.kind === 'rdv' ? 'rdv' : e.kind === 'fail' ? 'fail' : e.kind === 'ckpt' ? 'ckpt' : '' },
+      e.kind === 'bus' ? `⚡ ${e.text}` : e.kind === 'rdv' ? `🔓 ${e.text}` : e.kind === 'ckpt' ? `💾 ${e.text}` : e.text)))
   fill(layout.tl, [...rows, h('div', { style: 'height:6px' }), ...evs])
   layout.tlCount.textContent = `${s.timeline.filter((e) => e.kind === 'bus').length} events`
 
@@ -558,11 +589,31 @@ function startLive() {
 setInterval(() => { if (mode === 'live' && !state?.end) schedule() }, 1000)
 
 let playing = null
+let resumeInfo = null   // replay: { canResume, resumable: ['tester/phase'], checkpoints }
+function resumeNote(s) {
+  const r = s.resumedFrom
+  if (!r) return ''
+  return h('span', {}, ' ', h('b', {}, '↻ Resumed '), `from run ${r.run} (checkpoint after ${r.checkpoint}), `,
+    r.only ? `replaying ${r.target} only` : `starting at ${r.target}`,
+    `; the original run had spent ${money(r.priorCostUsd)} before that point.`)
+}
+async function resumeFrom(ev, from, only) {
+  ev.stopPropagation()
+  const b = ev.currentTarget
+  b.disabled = true; b.textContent = 'Starting…'
+  const res = await api(`/dash/runs/${encodeURIComponent(replayRun)}/resume`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ from, only }) })
+  const out = res.ok ? await res.json() : null
+  b.textContent = out ? 'Started: its dashboard opens' : 'Failed'
+  if (out) setTimeout(() => { location.hash = 'history'; route() }, 4000)
+}
 async function startReplay(id) {
   source?.close()
   mode = 'replay'; replayRun = id; layout = null
   const res = await api(`/dash/runs/${encodeURIComponent(id)}/events`)
   events = res.ok ? await res.json() : []
+  const ck = await api(`/dash/runs/${encodeURIComponent(id)}/checkpoints`).catch(() => null)
+  resumeInfo = ck?.ok ? await ck.json() : null
   cursor = events.at(-1)?.at ?? 0
   $('scrubber').hidden = false
   $('seek').value = 1000
@@ -599,7 +650,11 @@ async function showHistory() {
   for (const el of document.querySelectorAll('.stat')) el.hidden = true
   const rows = runs.map((r) => h('tr', { class: r.live || r.replay || r.finished ? 'click' : '',
       onclick: () => { location.hash = r.live ? '' : `run=${r.id}`; route() } },
-    h('td', { class: 'mono' }, r.id), h('td', {}, r.scenario),
+    h('td', { class: 'mono' }, r.id,
+      r.resumedFrom ? h('div', { class: 'muted', title: `checkpoint after ${r.resumedFrom.checkpoint}` },
+        `↻ ${r.resumedFrom.only ? 'replay of' : 'resumed at'} ${r.resumedFrom.target}, from ${r.resumedFrom.run}`) : null,
+      r.checkpoints ? h('div', { class: 'muted' }, `💾 ${r.checkpoints} checkpoint${r.checkpoints > 1 ? 's' : ''}`) : null),
+    h('td', {}, r.scenario),
     h('td', {}, r.live ? h('span', { class: 'pill live' }, 'live') : r.finished
       ? h('span', { class: `pill ${r.failed ? 'failed' : 'done'}` }, r.failed ? 'failed' : 'passed') : h('span', { class: 'pill' }, 'unfinished')),
     h('td', { class: 'mono' }, money(r.costUsd)), h('td', { class: 'muted' }, r.reason || ''),

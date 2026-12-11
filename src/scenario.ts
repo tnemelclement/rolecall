@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { parse } from 'yaml'
 import { z } from 'zod'
+import type { TesterResume } from './checkpoint.ts'
 
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/, 'lowercase letters, digits and dashes only')
 const eventName = z.string().regex(/^[a-z][a-z0-9._-]*$/, 'lowercase event name, e.g. order.placed')
@@ -103,6 +104,17 @@ export const scenarioSchema = z.object({
     serveHttps: z.array(z.url().startsWith('http://')).default([]),
     /** Third-party hosts the pages need (exact names, https only), or the preset `stripe`. */
     egressHosts: z.array(z.string().regex(/^(stripe|[a-z0-9-]+(\.[a-z0-9-]+)+)$/)).default([]),
+    /**
+     * Saves the app's state at each checkpoint (end of a passed phase), run by the CLI like a
+     * setup step, with $AIT_CHECKPOINT_DIR set: a command writes its dump there; a URL step's
+     * response body is saved there. Without it, a resume does not restore the app's data.
+     */
+    snapshot: z.array(step).default([]),
+    /**
+     * Puts a snapshot back before a resume, with $AIT_CHECKPOINT_DIR set to the snapshot's
+     * folder. A URL step without `body` sends what the snapshot URL step of the same rank got.
+     */
+    restore: z.array(step).default([]),
   }),
   limits: limits.default({ maxTurns: 60, maxMinutes: 20, maxBudgetUsd: 3 }),
   /** The whole run: a spend cap for all testers together, setup and teardown. */
@@ -262,6 +274,11 @@ const maskSteps = (steps: Step[]): Step[] =>
 export function withoutSecrets<T extends Scenario>(s: T): T {
   return {
     ...s,
+    target: {
+      ...s.target,
+      snapshot: maskSteps(s.target.snapshot ?? []),
+      restore: maskSteps(s.target.restore ?? []),
+    },
     run: { ...s.run, setup: maskSteps(s.run.setup), teardown: maskSteps(s.run.teardown) },
     testers: s.testers.map((t) => ({
       ...t,
@@ -292,6 +309,8 @@ export type TesterConfig = {
   httpsHosts?: string[]
   /** Set when the browser needs the egress proxy (external origins or egressHosts). */
   proxy?: { server: string; bypass: string[] }
+  /** Set by `ai-testers resume`: the phases already passed and where the tester was. */
+  resume?: TesterResume
 }
 
 /** Origins that are not services of the app compose file: reached through the egress proxy. */

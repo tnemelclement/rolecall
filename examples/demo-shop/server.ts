@@ -6,6 +6,10 @@
  * Two bugs are planted on purpose, to see whether the testers find them:
  * - a quantity of 0 is accepted and gives a 0.00 EUR order;
  * - the shipping email links to the tracking page without its token (access denied).
+ *   FIX_TRACKING_LINK=1 fixes it: the link carries the token, and a link without one asks for
+ *   the order's email address (so the emails already sent work too).
+ *
+ * Test-only routes: POST /__test/reset, /__test/snapshot (state as JSON) and /__test/restore.
  */
 import { randomBytes, randomInt } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -16,6 +20,7 @@ const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`
 const SMTP_HOST = process.env.SMTP_HOST ?? 'localhost'
 const SMTP_PORT = Number(process.env.SMTP_PORT ?? 1025)
 const MERCHANT_EMAIL = process.env.MERCHANT_EMAIL ?? 'merchant@testers.local'
+const FIX_TRACKING_LINK = process.env.FIX_TRACKING_LINK === '1'
 // Served in https (target.serveHttps): a __Host- cookie, Secure, as in production.
 const SESSION = BASE_URL.startsWith('https:') ? '__Host-session' : 'session'
 const SECURE = BASE_URL.startsWith('https:') ? '; Secure' : ''
@@ -190,6 +195,24 @@ async function shop(req: IncomingMessage, res: ServerResponse, url: URL): Promis
   const orderMatch = url.pathname.match(/^\/orders\/(\d+)(\/invoice)?$/)
   if (req.method === 'GET' && orderMatch) {
     const order = orders.find((o) => o.id === Number(orderMatch[1]))
+    // The fix: a link without its token asks for the order's email address.
+    if (FIX_TRACKING_LINK && order && !orderMatch[2] && !url.searchParams.has('token')) {
+      const email = url.searchParams.get('email')?.trim().toLowerCase()
+      if (email && email === order.email.toLowerCase()) {
+        redirect(res, `/orders/${order.id}?token=${order.token}`)
+        return true
+      }
+      html(
+        res,
+        page(
+          `Order #${order.id}`,
+          `${email ? '<p class="error">This is not the email address of this order.</p>' : ''}<div class="card"><form method="get" action="/orders/${order.id}">
+<label for="email">To see your order, enter the email address you ordered with</label>
+<input id="email" name="email" type="email" required><button type="submit">See my order</button></form></div>`,
+        ),
+      )
+      return true
+    }
     if (!order || url.searchParams.get('token') !== order.token) {
       html(
         res,
@@ -328,7 +351,7 @@ async function backOffice(req: IncomingMessage, res: ServerResponse, url: URL): 
         order.email,
         `Your order #${order.id} has shipped`,
         // Planted bug: the token is missing from this link.
-        `Hello ${order.name},\n\nGood news: your order #${order.id} is on its way.\n\nTrack it: ${BASE_URL}/orders/${order.id}\n\nDemo Shop`,
+        `Hello ${order.name},\n\nGood news: your order #${order.id} is on its way.\n\nTrack it: ${BASE_URL}/orders/${order.id}${FIX_TRACKING_LINK ? `?token=${order.token}` : ''}\n\nDemo Shop`,
       )
     redirect(res, `/admin/orders/${order.id}?saved=1`)
     return true
@@ -382,6 +405,49 @@ createServer(async (req, res) => {
       loginCodes.clear()
       sessions.clear()
       return void res.end('reset')
+    }
+    // Checkpoints (target.snapshot / target.restore): the whole state as JSON, and back.
+    if (url.pathname === '/__test/snapshot' && req.method === 'POST') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      return void res.end(
+        JSON.stringify({
+          orders: orders.map((o) => ({
+            ...o,
+            product: o.product.id,
+            invoice: o.invoice && { ...o.invoice, data: o.invoice.data.toString('base64') },
+          })),
+          loginCodes: [...loginCodes],
+          sessions: [...sessions],
+        }),
+      )
+    }
+    if (url.pathname === '/__test/restore' && req.method === 'POST') {
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      const saved = JSON.parse(raw) as {
+        orders: (Omit<Order, 'product' | 'invoice' | 'createdAt'> & {
+          product: string
+          invoice?: { name: string; type: string; data: string }
+          createdAt: string
+        })[]
+        loginCodes: [string, string][]
+        sessions: string[]
+      }
+      orders.splice(
+        0,
+        orders.length,
+        ...saved.orders.map((o) => ({
+          ...o,
+          product: products.find((p) => p.id === o.product) as Product,
+          invoice: o.invoice && { ...o.invoice, data: Buffer.from(o.invoice.data, 'base64') },
+          createdAt: new Date(o.createdAt),
+        })),
+      )
+      loginCodes.clear()
+      for (const [k, v] of saved.loginCodes) loginCodes.set(k, v)
+      sessions.clear()
+      for (const id of saved.sessions) sessions.add(id)
+      return void res.end('restored')
     }
     if ((await shop(req, res, url)) || (await backOffice(req, res, url))) return
     html(res, page('Not found', '<p>This page does not exist.</p>'), 404)

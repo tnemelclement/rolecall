@@ -21,6 +21,13 @@ what is **not** covered yet.
   credential and the run's tokens). A scenario file is code: only run scenarios you trust.
 - **The orchestrator's port is published on 127.0.0.1** (the CLI needs it for setup and
   teardown). Every route but `/health` needs a token; local processes can still reach it.
+- **Checkpoints hold session cookies.** `runs/<run>/checkpoints/*/*/testers/*/storage-state.json`
+  (and `runs/<run>/*/state/`, `runs/<run>/*/resume/`) log anyone who reads them in to the test
+  app as that tester. They are `0600` in `0700` folders and never committed, but any process of
+  your user can read them. The app's own dump (`app/`, written by `target.snapshot`) is not
+  masked: it holds whatever the app stores.
+- **The dashboard's resume button starts a run** (and spends) on your machine. Like the stop
+  button it needs the token in a header, so a cross-site form cannot press it.
 - **Live mode** puts testers on a network with internet access (see the README).
 - **`--keep`** leaves the orchestrator running with your credential in its environment.
 - **The tester's own process environment** still contains its credential values (passed by

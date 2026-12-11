@@ -36,17 +36,22 @@ async function runRequest(
   st: Extract<Step, { url: string }>,
   url: string,
   fetchImpl: typeof fetch,
+  body: { send?: string; save?: (text: string) => void } = {},
 ): Promise<StepResult> {
+  const payload = st.body ?? body.send
   const deadline = Date.now() + st.timeoutSeconds * 1000
   for (;;) {
     try {
       const res = await fetchImpl(url, {
         method: st.method,
         headers: st.headers,
-        ...(st.body === undefined ? {} : { body: st.body }),
+        ...(payload === undefined ? {} : { body: payload }),
         signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
       })
-      if (res.ok) return { ok: true }
+      if (res.ok) {
+        body.save?.(await res.text())
+        return { ok: true }
+      }
       return { ok: false, error: `${st.method} ${st.url}: HTTP ${res.status}` }
     } catch (error) {
       if (Date.now() >= deadline)
@@ -59,6 +64,8 @@ async function runRequest(
 /**
  * Runs steps in order, stops at the first failure.
  * @param resolveUrl maps a URL of a compose service (http://shop:3000) to its published port
+ * @param bodies target.snapshot / restore: the n-th URL step's response is saved as body n,
+ *   and a URL step without `body` sends body n (see checkpoint.ts)
  */
 export async function runSteps(
   steps: Step[],
@@ -67,15 +74,21 @@ export async function runSteps(
     env: NodeJS.ProcessEnv
     resolveUrl?: (url: string) => string
     fetchImpl?: typeof fetch
+    bodies?: { save?(n: number, text: string): void; load?(n: number): string | undefined }
   },
 ): Promise<StepResult> {
+  let n = 0
   for (const st of steps) {
     let result: StepResult
     try {
       result =
         'command' in st
           ? await runCommand(st.command, st.timeoutSeconds * 1000, ctx.cwd, ctx.env)
-          : await runRequest(st, ctx.resolveUrl?.(st.url) ?? st.url, ctx.fetchImpl ?? fetch)
+          : await runRequest(st, ctx.resolveUrl?.(st.url) ?? st.url, ctx.fetchImpl ?? fetch, {
+              send: ctx.bodies?.load?.(n),
+              save: ctx.bodies?.save && ((text) => ctx.bodies?.save?.(n, text)),
+            })
+      if ('url' in st) n++
     } catch (error) {
       result = { ok: false, error: String(error) }
     }

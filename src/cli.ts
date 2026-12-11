@@ -1,11 +1,20 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { stringify } from 'yaml'
+import {
+  type Checkpoint,
+  installResume,
+  mailpitMessages,
+  planResume,
+  type RunState,
+  scenarioSecrets,
+  writeCheckpoint,
+} from './checkpoint.ts'
 import { appServices, buildCompose, IMAGE, secretsVar, tokenVar } from './compose.ts'
 import { handleDashboard, isDashboardPath } from './dashboard/server.ts'
 import { runFailed, type TesterResult } from './orchestrator/summary.ts'
@@ -13,6 +22,7 @@ import { loadScenario, type Step, testerConfig, withoutSecrets } from './scenari
 import { runSteps, stepEnv } from './steps.ts'
 
 const USAGE = `Usage: pnpm ai-testers run <scenario.yaml> [options]
+       pnpm ai-testers resume <run> (--from <tester/phase> | --from-last-failure) [options]
        pnpm ai-testers dashboard [--port <n>]
 
 run options:
@@ -21,6 +31,15 @@ run options:
   --no-dashboard          do not stream the browsers to the dashboard
   --wait-for-start        start everything, open the dashboard, wait for a click on Start
                           (same as run.startPaused: true in the scenario)
+
+resume: a new run that starts at a phase of a finished run (runs/<run>), from the checkpoint
+saved before it: app data (target.restore), browser sessions, events, mail and passed phases.
+  --from <tester/phase>   the phase to start at ("follow-up" alone when the name is unique)
+  --from-last-failure     the first phase that failed in that run
+  --only                  play that phase only, then stop (to check a fix)
+  --scenario <file>       a different scenario file (default: the one the run used)
+  --open                  open the new run's dashboard in the browser
+  and the run options above.
 
 dashboard: open the history of past runs (runs/) without starting a run.`
 
@@ -44,7 +63,14 @@ type RunOptions = {
   dashboard: boolean
   dashboardPort?: number
   waitForStart?: boolean
+  open?: boolean
+  resume?: { run: string; from: string | 'last-failure'; only: boolean }
 }
+
+const runsDir = join(repoRoot, 'runs')
+/** A run id (2026-12-11T10-00-00) or a path to its folder. */
+const runFolder = (run: string) =>
+  existsSync(join(runsDir, run)) ? join(runsDir, run) : resolve(run)
 
 /** "# Claire, 42, customer" → "Claire, 42, customer": the dashboard's tile title. */
 const personaTitle = (persona: string) =>
@@ -68,6 +94,14 @@ async function main(file: string, opts: RunOptions): Promise<number> {
 
   const scenario = loadScenario(file)
   if (opts.waitForStart) scenario.run.startPaused = true
+  const secretValues = scenarioSecrets(scenario)
+  let resume: { checkpoint: Checkpoint; tester: string; phase: string } | undefined
+  if (opts.resume) {
+    resume = planResume(runFolder(opts.resume.run), scenario, opts.resume.from)
+    console.log(
+      `↻ Resuming ${opts.resume.run} at ${resume.tester}/${resume.phase}${opts.resume.only ? ' (this phase only)' : ''}, from the checkpoint after ${resume.checkpoint.name}`,
+    )
+  }
   const app = scenario.target.compose ? appServices(scenario.target.compose) : {}
   const serviceNames = Object.keys(app)
   if (scenario.live)
@@ -86,12 +120,31 @@ async function main(file: string, opts: RunOptions): Promise<number> {
     ),
   )
   if (scenario.target.serveHttps.length) mkdirSync(join(runDir, 'tls'))
+  const resumes =
+    resume && opts.resume
+      ? installResume({
+          checkpoint: resume.checkpoint,
+          fromRun: basename(runFolder(opts.resume.run)),
+          newRunDir: runDir,
+          testers: scenario.testers.map((t) => t.id),
+          target: resume,
+          only: opts.resume.only,
+        })
+      : {}
   for (const t of scenario.testers) {
     mkdirSync(join(runDir, t.id), { recursive: true })
     mkdirSync(join(t.persona, 'memory'), { recursive: true })
+    const resumeInfo = resumes[t.id]
     writeFileSync(
       join(runDir, t.id, 'tester.json'),
-      JSON.stringify(testerConfig(scenario, t, serviceNames), null, 2),
+      JSON.stringify(
+        {
+          ...testerConfig(scenario, t, serviceNames),
+          ...(resumeInfo ? { resume: resumeInfo } : {}),
+        },
+        null,
+        2,
+      ),
     )
     process.env[secretsVar(t.id)] = JSON.stringify(t.credentials)
   }
@@ -134,11 +187,28 @@ async function main(file: string, opts: RunOptions): Promise<number> {
     url.host = published
     return url.toString()
   }
-  const steps = (what: string, list: Step[]) =>
+  const steps = (what: string, list: Step[], checkpointDir?: string) =>
     runSteps(list, {
       cwd: scenario.dir,
-      env: stepEnv(process.env, { AIT_RUN_DIR: runDir, AIT_COMPOSE_FILE: composeFile }),
+      env: stepEnv(process.env, {
+        AIT_RUN_DIR: runDir,
+        AIT_COMPOSE_FILE: composeFile,
+        ...(checkpointDir ? { AIT_CHECKPOINT_DIR: checkpointDir } : {}),
+      }),
       resolveUrl,
+      // target.snapshot saves URL responses next to the dump, target.restore sends them back.
+      ...(checkpointDir
+        ? {
+            bodies: {
+              save: (n: number, text: string) =>
+                writeFileSync(join(checkpointDir, `body-${n}`), text, { mode: 0o600 }),
+              load: (n: number) => {
+                const f = join(checkpointDir, `body-${n}`)
+                return existsSync(f) ? readFileSync(f, 'utf8') : undefined
+              },
+            },
+          }
+        : {}),
     }).then((r) => {
       console.log(`  ${what}: ${r.ok ? 'ok' : `FAILED, ${r.error}`}`)
       return r
@@ -172,6 +242,24 @@ async function main(file: string, opts: RunOptions): Promise<number> {
       const setup = await steps('run setup', scenario.run.setup)
       if (!setup.ok) throw new Error('Run setup failed, no tester started')
     }
+    if (resume) {
+      const app = join(resume.checkpoint.dir, 'app')
+      if (!scenario.target.restore.length)
+        console.warn(
+          "⚠ No target.restore in the scenario: the app's data is NOT restored, only the browsers, events and mail.",
+        )
+      else if (resume.checkpoint.app !== 'saved')
+        console.warn(
+          `⚠ The checkpoint has no app snapshot (${resume.checkpoint.app}): app data not restored.`,
+        )
+      else {
+        const restored = await steps('target restore', scenario.target.restore, app)
+        if (!restored.ok) throw new Error('target.restore failed, no tester started')
+      }
+    } else if (!scenario.target.snapshot.length)
+      console.warn(
+        "  No target.snapshot: checkpoints keep the browsers, events and mail, not the app's data.",
+      )
     sh('docker', compose('up', '-d', '--no-recreate', '--quiet-pull'))
 
     console.log(
@@ -182,21 +270,35 @@ async function main(file: string, opts: RunOptions): Promise<number> {
         console.log(`  ${t.id} live: http://${port(`tester-${t.id}`, 6080)}/vnc.html`)
     const dashboardUrl = `http://${port('orchestrator', 4000)}/?token=${adminToken}`
     console.log(`  Dashboard: ${dashboardUrl}`)
+    if (opts.open && !scenario.run.startPaused) openUrl(dashboardUrl)
     if (scenario.run.startPaused) {
       console.log(
         `  ⏸ Waiting for Start on the dashboard (${scenario.run.startTimeoutMinutes} min max, run.startTimeoutMinutes)`,
       )
-      // The default browser, best effort: the URL is printed above anyway.
-      const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
-      spawn(opener, [dashboardUrl], { stdio: 'ignore', detached: true })
-        .on('error', () => {})
-        .unref()
+      openUrl(dashboardUrl)
     }
 
     const logs = spawn('docker', compose('logs', '-f', '--no-log-prefix', 'orchestrator'), {
       stdio: 'inherit',
     })
     const bus = `http://${port('orchestrator', 4000)}`
+    const mailpitUrl = `http://${port('mailpit', 8025)}`
+    const checkpoint = async (tester: string, phase: string) => {
+      const res = await admin('/state')
+      if (!res.ok) throw new Error(`orchestrator /state: HTTP ${res.status}`)
+      await writeCheckpoint({
+        runDir,
+        tester,
+        phase,
+        testers: scenario.testers,
+        state: (await res.json()) as RunState,
+        mails: await mailpitMessages(mailpitUrl, `ait:${mailpitPassword}`),
+        secrets: secretValues,
+        ...(scenario.target.snapshot.length
+          ? { snapshot: (dir: string) => steps('target snapshot', scenario.target.snapshot, dir) }
+          : {}),
+      })
+    }
     const admin = (path: string, payload?: unknown) =>
       fetch(`${bus}${path}`, {
         method: payload === undefined ? 'GET' : 'POST',
@@ -221,9 +323,25 @@ async function main(file: string, opts: RunOptions): Promise<number> {
           continue
         }
         const { hook } = (await res.json()) as {
-          hook: { id: number; tester: string; phase: string; kind: 'setup' | 'teardown' } | null
+          hook: {
+            id: number
+            tester: string
+            phase: string
+            kind: 'setup' | 'teardown' | 'checkpoint'
+          } | null
         }
         if (!hook) continue
+        if (hook.kind === 'checkpoint') {
+          const result = await checkpoint(hook.tester, hook.phase).then(
+            () => ({ ok: true }),
+            (error: unknown) => ({ ok: false, error: String(error) }),
+          )
+          console.log(
+            `  checkpoint ${hook.tester}/${hook.phase}: ${result.ok ? 'saved' : `FAILED, ${'error' in result ? result.error : ''}`}`,
+          )
+          await admin(`/hooks/${hook.id}`, result).catch(() => {})
+          continue
+        }
         const phase = scenario.testers
           .find((t) => t.id === hook.tester)
           ?.phases.find((p) => p.id === hook.phase)
@@ -256,10 +374,49 @@ async function main(file: string, opts: RunOptions): Promise<number> {
   return runFailed(all) || all.length < scenario.testers.length ? 1 : 0
 }
 
+/** The default browser, best effort: the URL is printed anyway. */
+function openUrl(url: string): void {
+  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
+  spawn(opener, [url], { stdio: 'ignore', detached: true })
+    .on('error', () => {})
+    .unref()
+}
+
+/** `resume`: the scenario file of the original run, unless --scenario says otherwise. */
+async function resumeRun(run: string, opts: RunOptions & { scenario?: string }): Promise<number> {
+  const dir = runFolder(run)
+  const saved = join(dir, 'scenario.json')
+  if (!existsSync(saved)) throw new Error(`No run ${run} (looked for ${saved})`)
+  const file = opts.scenario ?? (JSON.parse(readFileSync(saved, 'utf8')) as { file: string }).file
+  return main(file, opts)
+}
+
 /** The history of past runs, served on this machine (127.0.0.1) with a fresh token. */
 function history(port: number): Promise<number> {
   const token = randomBytes(24).toString('base64url')
-  const ctx = { token, runsDir: join(repoRoot, 'runs') }
+  const ctx = {
+    token,
+    runsDir,
+    // The "Resume from here" button: a new run, in the background, that opens its dashboard.
+    resume: (run: string, from: string, only: boolean) => {
+      const log = join(runsDir, run, `resume-${Date.now()}.log`)
+      const out = openSync(log, 'a', 0o600)
+      spawn(
+        process.execPath,
+        [
+          join(repoRoot, 'src/cli.ts'),
+          'resume',
+          run,
+          '--from',
+          from,
+          ...(only ? ['--only'] : []),
+          '--open',
+        ],
+        { cwd: repoRoot, stdio: ['ignore', out, out], detached: true },
+      ).unref()
+      return log
+    },
+  }
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     if (!isDashboardPath(url.pathname)) {
@@ -299,6 +456,11 @@ const parsed = (() => {
         'dashboard-port': { type: 'string' },
         'wait-for-start': { type: 'boolean', default: false },
         port: { type: 'string' },
+        from: { type: 'string' },
+        'from-last-failure': { type: 'boolean', default: false },
+        only: { type: 'boolean', default: false },
+        scenario: { type: 'string' },
+        open: { type: 'boolean', default: false },
       },
       allowNegative: true,
       // Unknown flags were always ignored: scripts that pass extra ones keep working.
@@ -320,17 +482,26 @@ const portOption = (v: string | undefined) => {
   }
   return n
 }
+const runOptions: RunOptions = {
+  keep: parsed.values.keep === true,
+  dashboard: parsed.values.dashboard !== false,
+  dashboardPort: portOption(str(parsed.values['dashboard-port'])),
+  waitForStart: parsed.values['wait-for-start'] === true,
+  open: parsed.values.open === true,
+}
+const from = parsed.values['from-last-failure'] === true ? 'last-failure' : str(parsed.values.from)
 const done =
   command === 'dashboard'
     ? history(portOption(str(parsed.values.port)) ?? 0)
     : command === 'run' && file
-      ? main(file, {
-          keep: parsed.values.keep === true,
-          dashboard: parsed.values.dashboard !== false,
-          dashboardPort: portOption(str(parsed.values['dashboard-port'])),
-          waitForStart: parsed.values['wait-for-start'] === true,
-        })
-      : usage(command ? 1 : 0)
+      ? main(file, runOptions)
+      : command === 'resume' && file && from
+        ? resumeRun(file, {
+            ...runOptions,
+            scenario: str(parsed.values.scenario),
+            resume: { run: file, from, only: parsed.values.only === true },
+          })
+        : usage(command ? 1 : 0)
 done.then(
   (code) => process.exit(code),
   (error: unknown) => {

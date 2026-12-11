@@ -45,6 +45,12 @@ export class Bus {
     return event
   }
 
+  /** A resume: the events of the original run, as they were (same keys, same times). */
+  restore(events: BusEvent[]): void {
+    this.events.push(...events)
+    this.settle()
+  }
+
   /** Marks a tester as finished: events it never emitted can no longer arrive from it. */
   finish(testerId: string): void {
     this.finished.add(testerId)

@@ -8,5 +8,7 @@ services:
       SMTP_HOST: mailpit
       SMTP_PORT: "1025"
       MERCHANT_EMAIL: marc@testers.local
+      # 1 fixes the planted tracking-link bug (to try a resume: see the README).
+      FIX_TRACKING_LINK: ${DEMO_FIX_TRACKING_LINK:-0}
     ports:
       - "3000"

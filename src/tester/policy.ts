@@ -51,7 +51,10 @@ const TESTER_TOOLS = [
 const inside = (path: unknown, dir: string) =>
   typeof path === 'string' && (resolve(path) === dir || resolve(path).startsWith(`${dir}/`))
 
-/** File reads in the persona and the tester's own output folder; writes in memory/ only. */
+/**
+ * File reads in the persona and the tester's own output folder, except state/ and resume/
+ * (browser session cookies); writes in memory/ only.
+ */
 export function isToolAllowed(
   name: string,
   input: Record<string, unknown>,
@@ -60,7 +63,12 @@ export function isToolAllowed(
   if (BROWSER_TOOLS.includes(name) || TESTER_TOOLS.includes(name)) return true
   const path = input.file_path ?? input.path ?? dirs.persona
   if (['Read', 'Glob', 'Grep'].includes(name))
-    return inside(path, dirs.persona) || inside(path, dirs.out)
+    return (
+      inside(path, dirs.persona) ||
+      (inside(path, dirs.out) &&
+        !inside(path, `${dirs.out}/state`) &&
+        !inside(path, `${dirs.out}/resume`))
+    )
   if (['Write', 'Edit'].includes(name)) return inside(path, dirs.memory)
   return false
 }

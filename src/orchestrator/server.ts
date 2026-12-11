@@ -4,11 +4,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { basename, join } from 'node:path'
 import { handleDashboard, isDashboardPath } from '../dashboard/server.ts'
 import { type ResolvedScenario, testerEmail } from '../scenario.ts'
-import { Mailbox } from '../tester/mail.ts'
+import { Mailbox, smtpSend } from '../tester/mail.ts'
 import { type Credential, startAuthRelay } from './auth-relay.ts'
-import { Bus, type WantedEvent } from './bus.ts'
+import { Bus, type BusEvent, type WantedEvent } from './bus.ts'
 import { Live } from './live.ts'
-import { type TesterResult, writeSummary } from './summary.ts'
+import { type PhaseResult, type TesterResult, writeSummary } from './summary.ts'
 
 /**
  * Orchestrator: the event bus over HTTP, phase gating, the run budget and the run summary.
@@ -29,7 +29,9 @@ import { type TesterResult, writeSummary } from './summary.ts'
  *   tester  POST /testers/:id/feed       { kind, text }          dashboard: thought, action, note
  *   tester  POST /testers/:id/frame      { url, data }           dashboard: browser frame (JPEG)
  *   admin   POST /testers/:id/exited                             container stopped
- *   admin   GET  /hooks/next | POST /hooks/:id                   the CLI runs setup / teardown
+ *   admin   GET  /hooks/next | POST /hooks/:id                   the CLI runs setup / teardown /
+ *                                                                 checkpoint
+ *   admin   GET  /state                                           what a checkpoint keeps
  *
  * The dashboard (admin token only) is served on the same port: see src/dashboard/server.ts.
  * Port 4002 is the authenticating relay to the Anthropic API (see auth-relay.ts).
@@ -52,6 +54,26 @@ for (const t of scenario.testers)
 
 const bus = new Bus(emitters)
 const startedAt = new Date()
+/** Phases that passed, per tester: a checkpoint records them, a resume starts after them. */
+const passed = new Map<string, PhaseResult[]>()
+
+/**
+ * Written by the CLI for `ai-testers resume`, from the chosen checkpoint: the events already
+ * emitted, the phases already passed and the mail already received.
+ */
+type ResumeFile = {
+  from: { run: string; checkpoint: string }
+  target: string
+  only: boolean
+  priorCostUsd: number
+  passed: Record<string, PhaseResult[]>
+  events: BusEvent[]
+  mails: { from: string; to: string[]; subject: string; text: string }[]
+}
+const resume = (() => {
+  const file = join(runDir, 'resume', 'resume.json')
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as ResumeFile) : undefined
+})()
 const results = new Map<string, TesterResult>()
 /** Latest spend reported by each tester (results override it once they arrive). */
 const spent = new Map<string, number>()
@@ -67,9 +89,16 @@ const personas = (() => {
   const file = join(runDir, 'personas.json')
   return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {}
 })()
+const resumedFrom = resume && {
+  ...resume.from,
+  target: resume.target,
+  only: resume.only,
+  priorCostUsd: resume.priorCostUsd,
+}
 live.push('run', {
   runId: process.env.AIT_RUN_ID ?? basename(runDir),
   startedAt: startedAt.getTime(),
+  ...(resumedFrom ? { resumedFrom } : {}),
   scenario: {
     name: scenario.name,
     description: scenario.description,
@@ -112,6 +141,39 @@ setInterval(() => {
       .catch(() => {})
 }, 4000).unref()
 
+// --- Resume: put back the events, the passed phases and the mail before anyone starts.
+const restored: Promise<void> = (async () => {
+  if (!resume) return
+  bus.restore(resume.events)
+  for (const event of resume.events) live.push('bus', { event, replayed: true })
+  for (const [tester, list] of Object.entries(resume.passed)) {
+    passed.set(tester, list)
+    const t = scenario.testers.find((x) => x.id === tester)
+    for (const p of list) {
+      bus.close(tester, t?.phases.find((x) => x.id === p.id)?.emits ?? [])
+      live.push('phase', { tester, phase: p.id, state: 'restored', verdict: p.verdict })
+    }
+  }
+  const smtp = { host: new URL(mailpitUrl).hostname, port: mailpitSmtpPort }
+  for (const m of resume.mails)
+    for (const to of m.to)
+      for (let tries = 0; ; tries++)
+        try {
+          await smtpSend(smtp, { from: m.from, to, subject: m.subject, text: m.text })
+          break
+        } catch (error) {
+          // Mailpit may still be starting.
+          if (tries >= 30) {
+            console.error(`[orchestrator] could not restore a mail to ${to}: ${error}`)
+            break
+          }
+          await new Promise((r) => setTimeout(r, 1000))
+        }
+  console.log(
+    `[orchestrator] resumed from ${resume.from.run} (${resume.from.checkpoint}): ${resume.events.length} events, ${resume.mails.length} mails`,
+  )
+})()
+
 const tokens = Object.entries(JSON.parse(process.env.AIT_TOKENS || '{}') as Record<string, string>)
 const adminToken = process.env.AIT_ADMIN_TOKEN ?? ''
 const same = (a: string, b: string) =>
@@ -134,7 +196,12 @@ function budgetStop(): string | undefined {
 }
 
 // --- Hooks: phase setup and teardown run in the CLI, which long-polls for them.
-type Hook = { id: number; tester: string; phase: string; kind: 'setup' | 'teardown' }
+type Hook = {
+  id: number
+  tester: string
+  phase: string
+  kind: 'setup' | 'teardown' | 'checkpoint'
+}
 const hookQueue: Hook[] = []
 const hookPollers: ((hook: Hook) => void)[] = []
 const hookResults = new Map<number, (r: { ok: boolean; error?: string }) => void>()
@@ -193,8 +260,9 @@ function startRun(): void {
   for (const w of startWaiters.splice(0)) w()
   armDeadline()
 }
-function waitForStart(): Promise<boolean> {
-  if (started) return Promise.resolve(true)
+async function waitForStart(): Promise<boolean> {
+  await restored
+  if (started) return true
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       startWaiters.splice(startWaiters.indexOf(done), 1)
@@ -260,7 +328,16 @@ function recordResult(id: string, result: TesterResult): void {
 function finishRun(reason: string): void {
   live.push('end', { reason })
   live.close()
-  writeSummary({ runDir, scenario, startedAt, results, events: bus.events, phaseLog, reason })
+  writeSummary({
+    runDir,
+    scenario,
+    startedAt,
+    results,
+    events: bus.events,
+    phaseLog,
+    reason,
+    ...(resumedFrom ? { resumedFrom } : {}),
+  })
   console.log(`[orchestrator] run finished (${reason}), summary written`)
   process.exit(0)
 }
@@ -307,6 +384,15 @@ const server = createServer(async (req, res) => {
       return send(res, 200, await bus.wait(list, wait))
     }
 
+    if (admin && url.pathname === '/state' && req.method === 'GET')
+      return send(res, 200, {
+        events: bus.events,
+        passed: Object.fromEntries(passed),
+        spent: Object.fromEntries(
+          scenario.testers.map((t) => [t.id, results.get(t.id)?.costUsd ?? spent.get(t.id) ?? 0]),
+        ),
+        priorCostUsd: resume?.priorCostUsd ?? 0,
+      })
     if (admin && url.pathname === '/hooks/next' && req.method === 'GET')
       return send(res, 200, { hook: await nextHook() })
     const hookRoute = url.pathname.match(/^\/hooks\/(\d+)$/)
@@ -452,6 +538,24 @@ async function phaseProgress(
   if (phase && state === 'done' && phase.teardown.length)
     reply = await runHook(id, phase.id, 'teardown')
   if (!reply.ok) console.log(`[orchestrator] ${id}/${phase?.id}: ${reply.error}`)
+  // A passed phase (the tester saved its browser first): checkpoint, after the teardown.
+  if (phase && state === 'done' && reply.ok && payload.checkpoint === true) {
+    passed.set(id, [
+      ...(passed.get(id) ?? []),
+      {
+        id: phase.id,
+        state: 'done',
+        ...(payload.verdict ? { verdict: payload.verdict as PhaseResult['verdict'] } : {}),
+        ...(Array.isArray(payload.expectations)
+          ? { expectations: payload.expectations as PhaseResult['expectations'] }
+          : {}),
+      },
+    ])
+    const saved = await runHook(id, phase.id, 'checkpoint')
+    live.push('checkpoint', { tester: id, phase: phase.id, ok: saved.ok, error: saved.error })
+    // A checkpoint that failed costs a resume, not the run.
+    if (!saved.ok) console.log(`[orchestrator] checkpoint ${id}/${phase.id}: ${saved.error}`)
+  }
   return { ...reply, stop: budgetStop() }
 }
 

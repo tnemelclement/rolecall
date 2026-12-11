@@ -207,6 +207,118 @@ run:
   setupTimeoutMinutes: 5 # per phase setup or teardown (default 5)
 ```
 
+## Checkpoints and resume
+
+A run that finds a bug at its fourth phase should not cost three phases again once the bug is
+fixed. At the end of every **passed** phase, the CLI saves a checkpoint; `resume` starts a new
+run right before a phase, from the checkpoint saved before it.
+
+```bash
+pnpm ai-testers resume <run> --from-last-failure        # the first phase that failed, and on
+pnpm ai-testers resume <run> --from claire/follow-up    # any phase that has a checkpoint before it
+pnpm ai-testers resume <run> --from-last-failure --only # replay that phase alone, then stop
+```
+
+`<run>` is a folder name of `runs/` (`2026-12-11T18-25-21`). The resume uses the scenario file
+of the original run, or `--scenario <file>` (a copy with the fix, another compose file...). It is
+a new run, in its own folder, that says where it comes from: in `summary.md`, `run.json`, the
+dashboard's banner and the history. Its cost is its own; the summary also gives what the
+original run had spent up to the checkpoint. In the dashboard's history (`pnpm ai-testers
+dashboard`), a finished run shows its checkpoints (💾) in the timeline and two buttons on each
+phase that has one before it: **Reprendre d'ici** (resume there) and **Rejouer seule** (that
+phase only). They start the resume in the background and open its dashboard.
+
+What a checkpoint holds (`runs/<run>/checkpoints/<tester>/<phase>/`), and what the resume does
+with it:
+
+| Saved                                                                                  | On resume                                                          |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| the app's data, by your `target.snapshot` hook (`app/`)                                | `target.restore` puts it back, after `run.setup`                   |
+| each browser: cookies and localStorage (Playwright storage state), URL                 | the browser starts with them; the tester is told to reopen the URL |
+| each tester's account of its phases (its own end-of-phase words, notes) and its memory | put back in its prompt, as data                                    |
+| the bus events, with their keys; the phases that passed                                | replayed before anyone starts: `waitFor` and `sameKeyAs` work      |
+| every mail in Mailpit (as text)                                                        | sent back to the same addresses before anyone starts               |
+| the spend so far (`meta.json`)                                                         | shown as the original run's cost                                   |
+
+A resumed tester skips its passed phases without a model call; a tester with nothing left to
+play does not start its agent at all. With `--only`, every phase but the chosen one is skipped.
+
+### Saving the app's state: `target.snapshot` and `target.restore`
+
+Two lists of steps, like `setup` (a command or a URL, run by the CLI on your machine), with
+`$AIT_CHECKPOINT_DIR` set to the checkpoint's `app/` folder. A command writes its dump there and
+reads it back; a URL step's response body is saved there, and the restore URL step of the same
+rank sends it back as its body (when it has none of its own). Without them the CLI warns: the
+resume restores the browsers, events and mail, but the app starts from `run.setup` only.
+
+Postgres (a `db` service in the app's compose file), ready to copy:
+
+```yaml
+target:
+  snapshot:
+    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T db pg_dump -U app -d app -Fc > "$AIT_CHECKPOINT_DIR/db.dump"
+  restore:
+    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T db pg_restore -U app -d app --clean --if-exists --no-owner < "$AIT_CHECKPOINT_DIR/db.dump"
+```
+
+`CREATE DATABASE … TEMPLATE` is faster for a large database, but the copy lives inside the
+database server: a resume starts new containers, so it only works with a server that outlives
+the run (a shared test database), and the template must have no open connection:
+
+```yaml
+snapshot:
+  - command: psql "$TEST_DB_ADMIN_URL" -c "DROP DATABASE IF EXISTS app_ckpt" -c "CREATE DATABASE app_ckpt TEMPLATE app"
+restore:
+  - command: psql "$TEST_DB_ADMIN_URL" -c "DROP DATABASE IF EXISTS app WITH (FORCE)" -c "CREATE DATABASE app TEMPLATE app_ckpt"
+```
+
+(one template per checkpoint if you want to resume from several: name it after
+`$(basename "$(dirname "$AIT_CHECKPOINT_DIR")")`.)
+
+SQLite (an `app` service with its database in `/data/app.db`; the image needs `sqlite3`):
+
+```yaml
+target:
+  snapshot:
+    - command: docker compose -f "$AIT_COMPOSE_FILE" exec -T app sqlite3 /data/app.db ".backup /tmp/ckpt.db" && docker compose -f "$AIT_COMPOSE_FILE" cp app:/tmp/ckpt.db "$AIT_CHECKPOINT_DIR/app.db"
+  restore:
+    - command: docker compose -f "$AIT_COMPOSE_FILE" cp "$AIT_CHECKPOINT_DIR/app.db" app:/data/app.db && docker compose -f "$AIT_COMPOSE_FILE" restart app
+```
+
+An app with its state in memory can expose test-only routes, as the demo shop does:
+
+```yaml
+target:
+  snapshot:
+    - url: http://shop:3000/__test/snapshot # returns the state as JSON
+  restore:
+    - url: http://shop:3000/__test/restore # receives that JSON
+```
+
+### Secrets in checkpoints
+
+- Credential values and step header values are replaced by `<secret>` in every file of a
+  checkpoint (the same masking as `scenario.json` and the dashboard's feed), mail and memory
+  included. The app's own dump (`app/`) is whatever your hook writes: it is not masked.
+- `storage-state.json` holds the browsers' **session cookies**: whoever has the file is logged
+  in to the test app as that tester until the session expires. Checkpoint folders are `0700`
+  and their files `0600`; `runs/` is in `.gitignore`, and each `checkpoints/` folder has its own
+  `.gitignore`. The tester's agent cannot read its own state files (`state/`, `resume/`).
+  Delete old runs you do not need (`rm -rf runs/<run>`).
+
+### Try it on the demo
+
+The demo shop fails on purpose at the last phase (the shipping email's tracking link has no
+token). `FIX_TRACKING_LINK=1` fixes it: the link gets its token, and a link without one asks for
+the order's email address, so the email already sent works too.
+
+```bash
+pnpm test:demo                                               # fails at claire/follow-up
+DEMO_FIX_TRACKING_LINK=1 pnpm ai-testers resume <run> --from-last-failure
+```
+
+See [the measured resume](#measured-resume) for what it costs.
+
 ## Writing a scenario
 
 A scenario is a YAML file. Paths are relative to it. `${VAR}` is replaced by the environment
@@ -407,6 +519,7 @@ unchanged.
 
 | Version | Change                                                                                       |
 | ------- | -------------------------------------------------------------------------------------------- |
+| 0.4     | `target.snapshot`, `target.restore` (checkpoints and `resume`)                               |
 | 0.3     | `target.serveHttps` (TLS proxy with a per-run CA)                                            |
 | 0.3     | `run.startPaused`, `run.startTimeoutMinutes`, `run.setupTimeoutMinutes`                      |
 | 0.2     | `target.egressHosts`; external https origins in `allowedOrigins` (`target.compose` optional) |
@@ -529,6 +642,21 @@ so that is a false positive. In an earlier run, Marc reported a missing "Saved."
 his own screenshot shows. Budget for longer scenarios accordingly: a few dollars per tester for
 a 15-minute session.
 
+### Measured resume
+
+The same demo, 2026-12-11, Claude Sonnet 5.5, subscription token (SDK estimates):
+
+| Run                                                                         | Phases played                                      | Cost      | Duration | Result     |
+| --------------------------------------------------------------------------- | -------------------------------------------------- | --------- | -------- | ---------- |
+| `pnpm test:demo`                                                            | claire/order, marc/process-order, claire/follow-up | $0.24     | 1.0 min  | **FAILED** |
+| `DEMO_FIX_TRACKING_LINK=1 pnpm ai-testers resume <run> --from-last-failure` | claire/follow-up                                   | **$0.07** | 0.4 min  | passed     |
+
+The full run failed at `claire/follow-up` (the tracking link gave 403) after checkpoints at the
+end of `claire/order` and `marc/process-order`. The resume restored the shop's orders and
+sessions, Claire's mailbox (with the shipping email of the first run) and the two events, then
+played only the follow-up: the old link now asks for her email address and shows "Shipped".
+Marc had nothing left to play and spent nothing.
+
 ## Limits
 
 - **Not deterministic.** Two runs of the same scenario differ: the agent may take another
@@ -556,6 +684,15 @@ a 15-minute session.
 - Third-party hosts must be listed one by one (`egressHosts`); a page that loads an unlisted host
   (analytics, fonts) gets a blocked request, which the tester may report.
 - Expected results are judged by the tester, not by code: same caveats as its bug reports.
+- **Resume.** Without `target.snapshot` / `target.restore`, the app's data is not restored.
+  Third-party services keep their own state and cannot be rolled back: a Stripe payment, a
+  webhook already delivered, a sent SMS or an external API's records stay as they are after the
+  checkpoint (use test mode and idempotent setup). Mail is restored as text (no HTML part, no
+  attachment). A checkpoint is taken when a phase passes, while other testers may be in the
+  middle of theirs: their browser state is the one at the end of their last phase, and the app
+  may hold part of what they did since. Browser state is cookies and localStorage, not
+  sessionStorage, IndexedDB or open tabs. A resumed tester knows its earlier phases from its own
+  account of them, not from the full conversation.
 
 ## Development
 

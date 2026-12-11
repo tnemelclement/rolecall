@@ -2,6 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join, resolve } from 'node:path'
+import { checkpointBefore, listCheckpoints } from '../checkpoint.ts'
 import type { DashEvent, Live } from '../orchestrator/live.ts'
 
 /**
@@ -18,12 +19,16 @@ import type { DashEvent, Live } from '../orchestrator/live.ts'
  *   GET  /dash/runs                       runs in runs/
  *   GET  /dash/runs/:run/events           a run's events, for the replay
  *   GET  /dash/runs/:run/file/<path>      a saved frame or screenshot of a run
+ *   GET  /dash/runs/:run/checkpoints      its checkpoints, and the phases a resume can start at
+ *   POST /dash/runs/:run/resume           { from, only } resume a finished run (Bearer)  history only
  */
 
 export type DashboardContext = {
   token: string
   /** The runs/ folder (history). */
   runsDir: string
+  /** Starts `ai-testers resume` in the background (history only); returns its log file. */
+  resume?(run: string, from: string, only: boolean): string
   live?: {
     runId: string
     live: Live
@@ -48,11 +53,13 @@ const json = (res: ServerResponse, status: number, payload: unknown) => {
 
 const RUN_ID = /^[0-9T-]+$/
 
+type RunResume = { target: string; only: boolean }
 type RunJson = {
   scenario?: string
   startedAt?: string
   endedAt?: string
   reason?: string
+  resumedFrom?: { run: string; checkpoint: string } & RunResume
   results?: Record<string, { costUsd?: number; status?: string; phases?: { verdict?: string }[] }>
   events?: { name: string; from: string; key?: string; at: string }[]
   phases?: { tester: string; phase: string; state: string; note?: string; at: string }[]
@@ -76,6 +83,10 @@ export function listRuns(runsDir: string, liveId?: string) {
       const run = readJson<RunJson>(join(runsDir, id, 'run.json'))
       const scenario = readJson<{ name: string }>(join(runsDir, id, 'scenario.json'))
       const results = Object.values(run?.results ?? {})
+      // A resumed run says so in run.json, or before it ends in resume/resume.json.
+      const resumeFile = readJson<{ from: { run: string; checkpoint: string } } & RunResume>(
+        join(runsDir, id, 'resume', 'resume.json'),
+      )
       return {
         id,
         scenario: scenario?.name ?? '?',
@@ -88,6 +99,10 @@ export function listRuns(runsDir: string, liveId?: string) {
             r.status === 'failed' || r.phases?.some((p) => p.verdict && p.verdict !== 'passed'),
         ),
         replay: existsSync(join(runsDir, id, 'live.jsonl')),
+        resumedFrom:
+          run?.resumedFrom ??
+          (resumeFile && { ...resumeFile.from, target: resumeFile.target, only: resumeFile.only }),
+        checkpoints: listCheckpoints(join(runsDir, id)).length,
       }
     })
 }
@@ -165,6 +180,50 @@ export async function handleDashboard(
   }
   if (req.method === 'GET' && path === '/dash/runs')
     return json(res, 200, { live: live?.runId ?? null, runs: listRuns(ctx.runsDir, live?.runId) })
+
+  const resumeRoute = path.match(/^\/dash\/runs\/([^/]+)\/(checkpoints|resume)$/)
+  if (resumeRoute) {
+    const [, id = '', what] = resumeRoute
+    const runDir = join(ctx.runsDir, id)
+    if (!RUN_ID.test(id) || !existsSync(join(runDir, 'scenario.json')))
+      return json(res, 404, { error: 'unknown run' })
+    const scenario = readJson<{ testers: { id: string; phases: { id: string }[] }[] }>(
+      join(runDir, 'scenario.json'),
+    )
+    const list = listCheckpoints(runDir)
+    // Phases a resume can start at: a checkpoint exists before them.
+    const resumable = (scenario?.testers ?? []).flatMap((t) =>
+      t.phases.filter((p) => checkpointBefore(list, t.id, p.id)).map((p) => `${t.id}/${p.id}`),
+    )
+    if (req.method === 'GET' && what === 'checkpoints')
+      return json(res, 200, {
+        canResume: Boolean(ctx.resume) && existsSync(join(runDir, 'run.json')),
+        resumable,
+        checkpoints: list.map((c) => ({
+          name: c.name,
+          at: c.at,
+          app: c.app,
+          costUsd: c.cost.totalUsd,
+        })),
+      })
+    // Bearer only (no cross-site form), a finished run, a phase that has a checkpoint.
+    if (req.method === 'POST' && what === 'resume' && header && ctx.resume) {
+      if (!existsSync(join(runDir, 'run.json')))
+        return json(res, 409, { error: 'the run is not finished' })
+      let body: { from?: unknown; only?: unknown } = {}
+      try {
+        let raw = ''
+        for await (const chunk of req) raw += chunk
+        body = JSON.parse(raw || '{}')
+      } catch {
+        return json(res, 400, { error: 'JSON body expected' })
+      }
+      const from = String(body.from ?? '')
+      if (!resumable.includes(from)) return json(res, 400, { error: `cannot resume at ${from}` })
+      return json(res, 202, { ok: true, log: ctx.resume(id, from, body.only === true) })
+    }
+    return json(res, 404, { error: 'not found' })
+  }
 
   const runRoute = path.match(/^\/dash\/runs\/([^/]+)\/(events|file\/(.+))$/)
   if (req.method === 'GET' && runRoute) {
