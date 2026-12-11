@@ -15,14 +15,44 @@ const limits = z.object({
   maxBudgetUsd: z.number().positive().default(3),
 })
 
+/**
+ * A setup or teardown step, run by the CLI on your machine: a shell command (cwd: the scenario
+ * folder) or an HTTP request. Fails on a non-zero exit code or a non-2xx status.
+ */
+const step = z.union([
+  z.strictObject({
+    command: z.string().min(1),
+    timeoutSeconds: z.number().positive().default(120),
+  }),
+  z.strictObject({
+    url: z.url(),
+    method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('POST'),
+    headers: z.record(z.string(), z.string()).default({}),
+    body: z.string().optional(),
+    timeoutSeconds: z.number().positive().default(60),
+  }),
+])
+
+/** `order.shipped`, or `{ event: order.shipped, sameKeyAs: order.placed }` to get only yours. */
+const waitItem = z.union([
+  eventName.transform((event) => ({ event, sameKeyAs: undefined as string | undefined })),
+  z.strictObject({ event: eventName, sameKeyAs: eventName.optional() }),
+])
+
 const phase = z.object({
   id,
   /** What the tester must do in this phase, in plain words. */
   mission: z.string().min(1),
   /** Events that must have been emitted (by anyone) before this phase starts. */
-  waitFor: z.array(eventName).default([]),
+  waitFor: z.array(waitItem).default([]),
   /** Events this tester promises to emit during the phase, with the `emit_event` tool. */
   emits: z.array(eventName).default([]),
+  /** Expected results, in plain words: the tester says which ones it saw, with evidence. */
+  expect: z.array(z.string().min(1)).default([]),
+  /** Run before the phase starts; if one fails, the phase is skipped. */
+  setup: z.array(step).default([]),
+  /** Run after the phase ends. */
+  teardown: z.array(step).default([]),
 })
 
 const tester = z.object({
@@ -55,10 +85,28 @@ export const scenarioSchema = z.object({
   target: z.object({
     /** Compose file with the app under test; its services join the sandbox network. */
     compose: z.string().optional(),
-    /** Origins the browsers may load (everything else is blocked). */
+    /**
+     * Origins the browsers may load (everything else is blocked). An origin that is not a
+     * service of the compose file is external: it must be https and goes through the egress proxy.
+     */
     allowedOrigins: z.array(z.url()).min(1),
+    /**
+     * http origins the browser treats as secure contexts (crypto.randomUUID, service workers,
+     * clipboard...), as on https. Chromium's --unsafely-treat-insecure-origin-as-secure.
+     */
+    secureOrigins: z.array(z.url().startsWith('http://')).default([]),
+    /** Third-party hosts the pages need (exact names, https only), or the preset `stripe`. */
+    egressHosts: z.array(z.string().regex(/^(stripe|[a-z0-9-]+(\.[a-z0-9-]+)+)$/)).default([]),
   }),
   limits: limits.default({ maxTurns: 60, maxMinutes: 20, maxBudgetUsd: 3 }),
+  /** The whole run: a spend cap for all testers together, setup and teardown. */
+  run: z
+    .object({
+      maxBudgetUsd: z.number().positive().optional(),
+      setup: z.array(step).default([]),
+      teardown: z.array(step).default([]),
+    })
+    .default({ setup: [], teardown: [] }),
   /** Expose a noVNC port per tester to watch the browsers live (relaxes network isolation). */
   live: z.boolean().default(false),
   testers: z.array(tester).min(1),
@@ -68,6 +116,25 @@ export type Scenario = z.infer<typeof scenarioSchema>
 export type Tester = Scenario['testers'][number]
 export type Phase = Tester['phases'][number]
 export type Limits = z.infer<typeof limits>
+export type Step = z.infer<typeof step>
+
+/** Hosts Stripe.js, Checkout and 3-D Secure load from (test mode included), per Stripe's CSP guide. */
+export const STRIPE_HOSTS = [
+  'js.stripe.com',
+  'api.stripe.com',
+  'checkout.stripe.com',
+  'hooks.stripe.com',
+  'm.stripe.network',
+  'm.stripe.com',
+  'q.stripe.com',
+  'r.stripe.com',
+  'b.stripecdn.com',
+  'errors.stripe.com',
+]
+
+export const egressHosts = (s: Scenario): string[] => [
+  ...new Set(s.target.egressHosts.flatMap((h) => (h === 'stripe' ? STRIPE_HOSTS : [h]))),
+]
 
 /** Scenario after loading: absolute paths, interpolated secrets, resolved defaults. */
 export type ResolvedScenario = Scenario & { file: string; dir: string }
@@ -90,7 +157,11 @@ export function interpolate(value: unknown, env: NodeJS.ProcessEnv): unknown {
 }
 
 export function parseScenario(yamlText: string, env: NodeJS.ProcessEnv = process.env): Scenario {
-  const scenario = scenarioSchema.parse(interpolate(parse(yamlText), env))
+  // merge: YAML merge keys (<<: *anchor), common in compose-style files.
+  const scenario = scenarioSchema.parse(interpolate(parse(yamlText, { merge: true }), env))
+  for (const o of scenario.target.secureOrigins)
+    if (!scenario.target.allowedOrigins.includes(o))
+      throw new Error(`secureOrigins: ${o} is not in allowedOrigins`)
   const ids = new Set<string>()
   const emitted = new Set<string>()
   for (const t of scenario.testers) {
@@ -99,11 +170,43 @@ export function parseScenario(yamlText: string, env: NodeJS.ProcessEnv = process
     for (const p of t.phases) for (const e of p.emits) emitted.add(e)
   }
   for (const t of scenario.testers)
-    for (const p of t.phases)
-      for (const e of p.waitFor)
-        if (!emitted.has(e))
-          throw new Error(`Phase ${t.id}/${p.id} waits for "${e}" but no phase emits it`)
+    t.phases.forEach((p, i) => {
+      for (const { event, sameKeyAs } of p.waitFor) {
+        if (!emitted.has(event))
+          throw new Error(`Phase ${t.id}/${p.id} waits for "${event}" but no phase emits it`)
+        if (sameKeyAs && !t.phases.slice(0, i).some((q) => q.emits.includes(sameKeyAs)))
+          throw new Error(
+            `Phase ${t.id}/${p.id}: sameKeyAs "${sameKeyAs}" must be emitted by ${t.id} in an earlier phase`,
+          )
+      }
+    })
+  const stuck = unreachablePhases(scenario)
+  if (stuck.length)
+    throw new Error(`These phases can never start (circular waits): ${stuck.join(', ')}`)
   return scenario
+}
+
+/**
+ * Phases that can never start. A phase starts once the tester's previous phase is over and
+ * every event it waits for can be emitted by a phase that can itself start (least fixed point).
+ */
+export function unreachablePhases(s: Scenario): string[] {
+  const ok = new Set<string>()
+  const key = (t: Tester, p: Phase) => `${t.id}/${p.id}`
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const t of s.testers)
+      t.phases.forEach((p, i) => {
+        const prev = t.phases[i - 1]
+        if (ok.has(key(t, p)) || (prev && !ok.has(key(t, prev)))) return
+        const canEmit = (e: string) =>
+          s.testers.some((u) => u.phases.some((q) => q.emits.includes(e) && ok.has(key(u, q))))
+        if (!p.waitFor.every((w) => canEmit(w.event))) return
+        ok.add(key(t, p))
+        changed = true
+      })
+  }
+  return s.testers.flatMap((t) => t.phases.map((p) => key(t, p)).filter((k) => !ok.has(k)))
 }
 
 export function loadScenario(file: string, env: NodeJS.ProcessEnv = process.env): ResolvedScenario {
@@ -127,13 +230,26 @@ export function testerLimits(s: Scenario, t: Tester): Limits {
   return { ...s.limits, ...t.limits }
 }
 
+const maskSteps = (steps: Step[]): Step[] =>
+  steps.map((st) =>
+    'url' in st
+      ? { ...st, headers: Object.fromEntries(Object.keys(st.headers).map((k) => [k, '<secret>'])) }
+      : st,
+  )
+
 /** The scenario as written to disk and shared with containers: credential values removed. */
 export function withoutSecrets<T extends Scenario>(s: T): T {
   return {
     ...s,
+    run: { ...s.run, setup: maskSteps(s.run.setup), teardown: maskSteps(s.run.teardown) },
     testers: s.testers.map((t) => ({
       ...t,
       credentials: Object.fromEntries(Object.keys(t.credentials).map((k) => [k, '<secret>'])),
+      phases: t.phases.map((p) => ({
+        ...p,
+        setup: maskSteps(p.setup),
+        teardown: maskSteps(p.teardown),
+      })),
     })),
   }
 }
@@ -144,24 +260,52 @@ export type TesterConfig = {
   language: string
   model: string
   allowedOrigins: string[]
+  secureOrigins: string[]
   live: boolean
   limits: Limits
   tester: Tester
   peers: Record<string, string>
+  /** Events that must be emitted with a key: some phase waits for them with sameKeyAs. */
+  keyedEvents: string[]
+  /** Set when the browser needs the egress proxy (external origins or egressHosts). */
+  proxy?: { server: string; bypass: string[] }
 }
 
-export function testerConfig(s: Scenario, t: Tester): TesterConfig {
+/** Origins that are not services of the app compose file: reached through the egress proxy. */
+export const externalOrigins = (s: Scenario, services: string[]): string[] =>
+  s.target.allowedOrigins.filter((o) => !services.includes(new URL(o).hostname))
+
+/** @param services service names of the app compose file (reached directly on the sandbox). */
+export function testerConfig(s: Scenario, t: Tester, services: string[] = []): TesterConfig {
   const safe = withoutSecrets(s).testers.find((x) => x.id === t.id) as Tester
+  const egress = egressHosts(s)
+  const proxied = egress.length > 0 || externalOrigins(s, services).length > 0
   return {
     name: s.name,
     language: s.language,
     model: s.model,
-    allowedOrigins: s.target.allowedOrigins,
+    allowedOrigins: [...s.target.allowedOrigins, ...egress.map((h) => `https://${h}`)],
+    secureOrigins: s.target.secureOrigins,
     live: s.live,
     limits: testerLimits(s, t),
-    tester: safe,
+    // Setup and teardown run on the CLI side: the tester never sees them.
+    tester: { ...safe, phases: safe.phases.map((p) => ({ ...p, setup: [], teardown: [] })) },
     peers: Object.fromEntries(
       s.testers.filter((x) => x.id !== t.id).map((x) => [x.id, testerEmail(x)]),
     ),
+    keyedEvents: [
+      ...new Set(
+        s.testers.flatMap((x) =>
+          x.phases.flatMap((p) =>
+            p.waitFor.flatMap((w) => (w.sameKeyAs ? [w.event, w.sameKeyAs] : [])),
+          ),
+        ),
+      ),
+    ],
+    ...(proxied
+      ? {
+          proxy: { server: 'http://egress:3128', bypass: [...services, 'mailpit', 'orchestrator'] },
+        }
+      : {}),
   }
 }

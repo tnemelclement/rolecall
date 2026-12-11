@@ -1,6 +1,6 @@
 {
   "name": "ai-testers",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "AI testers for web apps: Claude agents with a persona, a browser and a mailbox, coordinated on multi-role scenarios",
   "license": "MIT",

@@ -371,6 +371,13 @@ createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? '/', BASE_URL)
     if (url.pathname === '/health') return void res.end('ok')
+    // Test-only reset, called by the scenario's run setup: a clean slate without a restart.
+    if (url.pathname === '/__test/reset' && req.method === 'POST') {
+      orders.length = 0
+      loginCodes.clear()
+      sessions.clear()
+      return void res.end('reset')
+    }
     if ((await shop(req, res, url)) || (await backOffice(req, res, url))) return
     html(res, page('Not found', '<p>This page does not exist.</p>'), 404)
   } catch (error) {

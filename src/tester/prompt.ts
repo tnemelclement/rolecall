@@ -53,12 +53,15 @@ ${credentials.length ? `- Your test credentials are secret: you never see them. 
 
 export function phasePrompt(phase: Phase, events: BusEvent[]): string {
   const received = events.length
-    ? `\n\nEvents you were waiting for:\n${events.map((e) => `- ${e.name} from ${e.from}: ${JSON.stringify(e.data)}`).join('\n')}`
+    ? `\n\nEvents you were waiting for:\n${events.map((e) => `- ${e.name} from ${e.from}${e.key ? ` (key ${e.key})` : ''}: ${JSON.stringify(e.data)}`).join('\n')}`
     : ''
   const emits = phase.emits.length
-    ? `\n\nWhen it is done, emit: ${phase.emits.join(', ')} (with the useful data).`
+    ? `\n\nWhen it is done, emit: ${phase.emits.join(', ')} (with the useful data, and the key of what it is about).`
     : ''
-  return `## Phase "${phase.id}"\n\n${phase.mission.trim()}${received}${emits}\n\nTell me briefly when this phase is over.`
+  const expected = phase.expect.length
+    ? `\n\nExpected results (check each one, do not assume):\n${phase.expect.map((e, i) => `${i + 1}. ${e}`).join('\n')}\n\nBefore you say the phase is over, call report_expectations with your verdict and evidence for each one.`
+    : ''
+  return `## Phase "${phase.id}"\n\n${phase.mission.trim()}${received}${emits}${expected}\n\nTell me briefly when this phase is over.`
 }
 
 export const reportPrompt = (memoryDir: string, language: string) => `The test is over.

@@ -1,9 +1,17 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { parse } from 'yaml'
-import type { ResolvedScenario } from './scenario.ts'
+import { egressHosts, externalOrigins, type ResolvedScenario } from './scenario.ts'
 
-export const IMAGE = 'ai-testers:local'
+/**
+ * One image tag per checkout: two clones or worktrees running at once must not rebuild each
+ * other's image in the middle of a run.
+ */
+export const IMAGE = `ai-testers:${createHash('sha256')
+  .update(resolve(import.meta.dirname, '..'))
+  .digest('hex')
+  .slice(0, 12)}`
 const MAILPIT_IMAGE = 'axllent/mailpit:v1.34.1'
 
 type Service = Record<string, unknown>
@@ -19,6 +27,23 @@ const SHARED_NETWORKS = ['sandbox', 'egress']
 /** Env var (in the CLI's environment) holding a tester's credentials as JSON. Never on disk. */
 export const secretsVar = (testerId: string) =>
   `AIT_SECRETS_${testerId.toUpperCase().replace(/-/g, '_')}`
+
+/** A `${VAR}` reference that docker compose fills from the CLI's environment. */
+const composeVar = (name: string) => `\${${name}}`
+
+/** Env var holding a tester's bus token (also its placeholder API credential). Never on disk. */
+export const tokenVar = (testerId: string) =>
+  `AIT_TOKEN_${testerId.toUpperCase().replace(/-/g, '_')}`
+
+/** Hosts the egress proxy opens tunnels to: external origins and egressHosts. */
+export function egressAllowlist(scenario: ResolvedScenario, services: string[]): string[] {
+  return [
+    ...new Set([
+      ...externalOrigins(scenario, services).map((o) => new URL(o).hostname),
+      ...egressHosts(scenario),
+    ]),
+  ]
+}
 
 /** Published ports bind to 127.0.0.1 only: mail (login codes) and noVNC stay off the LAN. */
 export function localOnly(port: unknown): unknown {
@@ -51,7 +76,9 @@ function absolutize(service: Service, baseDir: string): Service {
 }
 
 export function appServices(composeFile: string): Record<string, Service> {
-  const doc = parse(readFileSync(composeFile, 'utf8')) as { services?: Record<string, Service> }
+  const doc = parse(readFileSync(composeFile, 'utf8'), { merge: true }) as {
+    services?: Record<string, Service>
+  }
   const services: Record<string, Service> = {}
   for (const [name, service] of Object.entries(doc.services ?? {}))
     services[name] = { ...absolutize(service, dirname(composeFile)), networks: SHARED_NETWORKS }
@@ -69,14 +96,23 @@ export function buildCompose(
   } = {},
 ): Record<string, unknown> {
   const app = opts.app ?? (scenario.target.compose ? appServices(scenario.target.compose) : {})
-  for (const reserved of ['mailpit', 'orchestrator'])
+  for (const reserved of ['mailpit', 'orchestrator', 'egress'])
     if (reserved in app) throw new Error(`The app compose file cannot define "${reserved}"`)
+  for (const origin of externalOrigins(scenario, Object.keys(app)))
+    if (!origin.startsWith('https://'))
+      throw new Error(`${origin} is not a service of the app compose file, so it must be https`)
+  const allow = egressAllowlist(scenario, Object.keys(app))
   const credential = opts.credential ?? 'apiKey'
   const services: Record<string, Service> = {
     ...app,
     mailpit: {
       image: MAILPIT_IMAGE,
-      environment: { MP_SMTP_AUTH_ACCEPT_ANY: '1', MP_SMTP_AUTH_ALLOW_INSECURE: '1' },
+      // The web UI and API (inboxes, send) need a password only the orchestrator and you have.
+      environment: {
+        MP_SMTP_AUTH_ACCEPT_ANY: '1',
+        MP_SMTP_AUTH_ALLOW_INSECURE: '1',
+        MP_UI_AUTH: composeVar('AIT_MAILPIT_AUTH'),
+      },
       ports: [localOnly('8025')],
       networks: SHARED_NETWORKS,
     },
@@ -89,9 +125,15 @@ export function buildCompose(
         RUN_DIR: '/run-out',
         ANTHROPIC_API_KEY: credential === 'apiKey' ? null : '',
         CLAUDE_CODE_OAUTH_TOKEN: credential === 'oauthToken' ? null : '',
+        // Bus tokens of every tester, the CLI's admin token, Mailpit's password: env only.
+        AIT_TOKENS: composeVar('AIT_TOKENS'),
+        AIT_ADMIN_TOKEN: composeVar('AIT_ADMIN_TOKEN'),
+        AIT_MAILPIT_AUTH: composeVar('AIT_MAILPIT_AUTH'),
       },
       volumes: [`${runDir}:/run-out`],
       networks: SHARED_NETWORKS,
+      // The CLI reaches the bus here (admin token) to run phase setup and teardown.
+      ports: [localOnly('4000')],
       ...(opts.user ? { user: opts.user } : {}),
       healthcheck: {
         test: [
@@ -105,6 +147,16 @@ export function buildCompose(
       },
     },
   }
+  if (allow.length)
+    services.egress = {
+      image: IMAGE,
+      pull_policy: 'never',
+      command: ['node', 'src/egress.ts'],
+      environment: { EGRESS_ALLOW: allow.join(',') },
+      networks: SHARED_NETWORKS,
+      cap_drop: ['ALL'],
+      security_opt: ['no-new-privileges:true'],
+    }
   for (const t of scenario.testers) {
     services[`tester-${t.id}`] = {
       image: IMAGE,
@@ -115,10 +167,12 @@ export function buildCompose(
         LIVE: scenario.live ? '1' : '0',
         HOME: '/tmp',
         ANTHROPIC_BASE_URL: 'http://orchestrator:4002',
-        // A placeholder of the same kind as the real credential: the relay swaps it.
+        // The tester's bus token, interpolated by docker compose from the CLI's environment.
+        TESTER_TOKEN: composeVar(tokenVar(t.id)),
+        // The same token stands in for the API credential: the relay checks it, then swaps it.
         ...(credential === 'apiKey'
-          ? { ANTHROPIC_API_KEY: 'sk-ant-placeholder-swapped-by-relay' }
-          : { CLAUDE_CODE_OAUTH_TOKEN: 'placeholder-swapped-by-relay' }),
+          ? { ANTHROPIC_API_KEY: composeVar(tokenVar(t.id)) }
+          : { CLAUDE_CODE_OAUTH_TOKEN: composeVar(tokenVar(t.id)) }),
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         // Interpolated by docker compose from the CLI's environment: not written to disk.
         TESTER_SECRETS: `\${${secretsVar(t.id)}:-{}}`,
@@ -141,6 +195,7 @@ export function buildCompose(
       depends_on: {
         orchestrator: { condition: 'service_healthy' },
         mailpit: { condition: 'service_started' },
+        ...(allow.length ? { egress: { condition: 'service_started' } } : {}),
         ...Object.fromEntries(
           Object.keys(app).map((name) => [name, { condition: 'service_started' }]),
         ),

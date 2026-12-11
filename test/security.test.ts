@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { isRelayPath, relayHeaders } from '../src/orchestrator/auth-relay.ts'
-import { waitForEvents } from '../src/tester/bus-client.ts'
+import { OrchestratorClient } from '../src/tester/bus-client.ts'
 import { BROWSER_TOOLS, isToolAllowed, secretsDotenv } from '../src/tester/policy.ts'
 
 const dirs = { persona: '/persona', out: '/run-out', memory: '/persona/memory' }
@@ -57,13 +58,17 @@ test('secrets are written as a quoted dotenv file', () => {
 
 test('waiting longer than one long-poll keeps polling until the event comes', async () => {
   let calls = 0
-  const fakeFetch = (async () => {
+  const fakeFetch = (async (_url: string, init: RequestInit) => {
+    assert.equal(new Headers(init.headers).get('authorization'), 'Bearer t')
     calls++
     const body =
       calls < 3 ? { ok: false, reason: 'timeout', missing: ['e'] } : { ok: true, events: [] }
     return new Response(JSON.stringify(body))
   }) as typeof fetch
-  const result = await waitForEvents('http://o', ['e'], 60_000, fakeFetch)
+  const result = await new OrchestratorClient('http://o', 't', fakeFetch).wait(
+    [{ name: 'e' }],
+    60_000,
+  )
   assert.equal(result.ok, true)
   assert.equal(calls, 3)
 })
@@ -71,6 +76,17 @@ test('waiting longer than one long-poll keeps polling until the event comes', as
 test('a "never" answer stops the wait at once', async () => {
   const fakeFetch = (async () =>
     new Response(JSON.stringify({ ok: false, reason: 'never', missing: ['e'] }))) as typeof fetch
-  const result = await waitForEvents('http://o', ['e'], 60_000, fakeFetch)
+  const result = await new OrchestratorClient('http://o', 't', fakeFetch).wait(
+    [{ name: 'e' }],
+    60_000,
+  )
   assert.equal(!result.ok && result.reason, 'never')
+})
+
+test('every tool of the tester server is on the allow list', () => {
+  const source = readFileSync('src/tester/tools.ts', 'utf8')
+  const names = [...source.matchAll(/tool\(\s*'([a-z_]+)'/g)].map((m) => m[1])
+  assert.ok(names.length >= 9)
+  for (const name of names)
+    assert.equal(isToolAllowed(`mcp__tester__${name}`, {}, dirs), true, name)
 })

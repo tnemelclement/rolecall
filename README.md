@@ -23,17 +23,20 @@ flowchart LR
       A2["Claude agent"] --> B2["Playwright MCP<br/>Chromium"]
     end
     APP["app under test<br/>(e.g. demo shop)"]
-    MP["Mailpit<br/>one address per tester"]
-    O["orchestrator<br/>event bus + phases<br/>+ API relay (holds the key)"]
+    MP["Mailpit (password)<br/>one address per tester"]
+    O["orchestrator<br/>event bus + phases + mail<br/>+ API relay (holds the key)"]
+    E["egress proxy<br/>https, listed hosts only"]
     B1 --> APP
     B2 --> APP
+    B1 -. "external origins,<br/>Stripe" .-> E
     APP -- SMTP --> MP
-    A1 -- mail tools --> MP
-    A2 -- mail tools --> MP
-    A1 -- emit / wait --> O
-    A2 -- emit / wait --> O
+    A1 -- "emit / wait / mail<br/>(own token)" --> O
+    A2 -- "emit / wait / mail<br/>(own token)" --> O
+    O --> MP
   end
   O -- "/v1/messages only" --> API["Anthropic API"]
+  E --> EXT["staging site, js.stripe.com…"]
+  CLI["CLI (your machine)<br/>setup / teardown"] -- admin token --> O
   P["persona folder<br/>persona.md, memory/, docs/, photos/"] -.mounted.-> T1
   O -.writes.-> R["runs/&lt;date&gt;/summary.md"]
   T1 -.writes.-> R2["runs/&lt;date&gt;/claire/"]
@@ -47,10 +50,15 @@ flowchart LR
 - **The orchestrator** is a small HTTP server. Testers emit events (`order.placed`) and wait for
   them; a phase with `waitFor` starts only once its events exist. If the tester that should emit
   an event finishes its phase without emitting it, waiters are released at once with an error
-  instead of hanging. When every tester is done, it writes `summary.md`.
+  instead of hanging. It also adds up the spend of all testers against the run budget, and asks
+  the CLI to run each phase's setup and teardown. When every tester is done, it writes
+  `summary.md`. Every call carries a token: each tester has its own and can only speak for itself.
 - **Mailpit** catches every email the app sends. Each tester has its own address
   (`<id>@testers.local`) and tools to list, read and wait for mail, with links and one-time codes
-  already extracted. Testers can also email each other.
+  already extracted. Testers can also email each other. Mailpit is password-protected: testers
+  read their own inbox through the orchestrator.
+- **The egress proxy** (only when the scenario needs it) lets the browsers reach an external
+  https site (a staging server) and third-party hosts such as Stripe, and nothing else.
 - **The persona folder** is mounted read-only into the container: `persona.md` (identity, role,
   character, browsing habits), `docs/` and `photos/` (files the tester can upload). Only
   `memory/` is writable: the agent writes its notes there at the end of each run and reads them
@@ -84,12 +92,12 @@ when it is set, it is used instead of the key. Do not use a subscription token f
 client, CI or anything you distribute: use an API key.
 
 The first run builds the tester image (Chromium included, about 2 minutes). The CLI prints the
-Mailpit URL so you can read the emails while the testers work, streams the orchestrator's log,
-then prints the summary. Results land in `runs/<date>/`:
+Mailpit URL and its per-run password so you can read the emails while the testers work, streams
+the orchestrator's log, then prints the summary. Results land in `runs/<date>/`:
 
 ```
 runs/2026-12-11T15-30-00/
-  summary.md                 the whole run: testers, events, bugs, UX frictions
+  summary.md                 the whole run: result, testers, expected results, events, bugs, UX frictions
   run.json                   the same, machine-readable
   claire/
     report.md                steps, bugs, UX frictions, persona quotes, observation log
@@ -104,13 +112,16 @@ runs/2026-12-11T15-30-00/
 Run your own scenario with `pnpm ai-testers run path/to/scenario.yaml`. `--keep` leaves the
 containers running after the run (the CLI prints the `docker compose down` command to stop
 them); the orchestrator container then still holds your API key. Ctrl-C stops and removes the
-containers. The CLI exits with code 1 when a tester failed.
+containers. The CLI exits with code 1 when a tester failed, a tester did not finish, or a phase
+missed one of its expected results.
 
 ## Writing a scenario
 
 A scenario is a YAML file. Paths are relative to it. `${VAR}` is replaced by the environment
 variable (after the YAML is parsed, so any character is safe), so credentials stay out of the
-file.
+file. Inside a flow mapping (`{ ... }`), quote it: `{ Authorization: "${RESET_TOKEN}" }`.
+YAML anchors and merge keys work (`x-tester: &tester ...` then `- <<: *tester`), in the
+scenario and in the app compose file.
 
 ```yaml
 name: demo-shop
@@ -120,12 +131,22 @@ model: claude-sonnet-5-5
 target:
   compose: ./compose.yaml # the app under test, as a compose file (optional)
   allowedOrigins: # the only origins the browsers may load
-    - http://shop:3000
+    - http://shop:3000 # a compose service: reached directly
+    # - https://staging.example.com  # not a service: external, https only, via the egress proxy
+  secureOrigins: [] # http origins to treat as https (secure context), e.g. [http://shop:3000]
+  egressHosts: [] # third-party hosts the pages need, e.g. [stripe] (see below)
 
 limits: # per tester; each tester can override them
   maxTurns: 45 # agent turns for the whole run
   maxMinutes: 15 # wall clock, waiting included
   maxBudgetUsd: 2 # enforced by the Agent SDK
+
+run: # the whole run (optional)
+  maxBudgetUsd: 3 # all testers together
+  setup: # before any tester starts; a failure stops the run
+    - url: http://shop:3000/__test/reset
+  teardown: # after the run, even a failed one
+    - command: ./scripts/clean-test-db.sh
 
 live: false # true: watch each browser over noVNC (see Limits)
 
@@ -140,8 +161,12 @@ testers:
       - id: order
         mission: Buy two mugs as a gift for your sister.
         emits: [order.placed]
+        expect: # plain-language expected results: the phase passes when all are met
+          - The shop shows an order number after checkout
+        setup: # before this phase; a failure skips the phase
+          - command: pnpm --dir ../app db:seed-catalogue
       - id: follow-up
-        waitFor: [order.shipped]
+        waitFor: [{ event: order.shipped, sameKeyAs: order.placed }] # only my order
         mission: Follow the shipping email and check the order status.
 
   - id: marc
@@ -152,18 +177,124 @@ testers:
         waitFor: [order.placed]
         mission: Process the new order, upload the invoice, mark it shipped.
         emits: [order.shipped]
+        teardown: # after this phase
+          - url: https://staging.example.com/__test/mails
+            method: DELETE
+            headers: { Authorization: "Bearer ${STAGING_RESET_TOKEN}" }
 ```
 
 Rules checked when the scenario loads: tester ids are unique, every `waitFor` event is emitted
-by some phase, every persona folder has a `persona.md`.
+by some phase, a `sameKeyAs` event is emitted by the same tester in an earlier phase, every
+persona folder has a `persona.md`, and **no phase is stuck**: a phase whose events can only come
+from phases that themselves wait for it (A waits for B, B waits for A) is refused with the list
+of stuck phases. At run time, a waiter is released at once when the tester that should emit its
+event ends the phase without emitting it.
 
 Missions say _what_ to achieve, not _how_: the point is to see how the persona finds their way.
 Emitted events carry data (an order number, an email) that the waiting tester receives in its
 phase prompt.
 
+### Expected results
+
+`expect` lists what must be true at the end of a phase, in plain words. The tester checks each
+one and reports met or not met with its evidence (what the page or email showed, a screenshot).
+The phase verdict is `passed` (all met), `failed` (one not met) or `not judged` (the tester did
+not report on all of them). Verdicts and evidence appear in each `report.md` and in
+`summary.md`; the run result is `FAILED` and the CLI exits with 1 as soon as one phase is not
+`passed`. The tester is an AI: read a `failed` with its evidence before filing a bug.
+
+### Correlated events
+
+When several testers emit the same event (two customers each place an order), a waiting tester
+should get _its_ event, not the latest one. Events carry a `key`, the id of what they are about
+(an order number):
+
+- `waitFor: [{ event: order.shipped, sameKeyAs: order.placed }]` waits for the `order.shipped`
+  whose key is the key of the `order.placed` this tester emitted itself.
+- The testers are told to set the key: emitting `order.placed` or `order.shipped` without a key
+  is refused as soon as some phase correlates on them, and a tester that ships an order reuses
+  the key of the `order.placed` it received.
+- A plain `waitFor: [order.shipped]` still takes the latest occurrence, whatever its key.
+
+### Setup and teardown
+
+`run.setup`, `run.teardown` and each phase's `setup` and `teardown` are lists of steps. They run
+**on your machine, in the CLI**, never in a tester container, and the testers never see them:
+
+| Step                                                                                 | Succeeds when |
+| ------------------------------------------------------------------------------------ | ------------- |
+| `command: <shell>` (`timeoutSeconds`, default 120)                                   | exit code 0   |
+| `url: <url>` (`method` default POST, `headers`, `body`, `timeoutSeconds` default 60) | HTTP 2xx      |
+
+- Commands run with `sh -c` in the scenario's folder, with your environment minus the API
+  credential and the run's tokens, plus `AIT_RUN_DIR` and `AIT_COMPOSE_FILE` (so a command can
+  run `docker compose -f "$AIT_COMPOSE_FILE" exec -T db psql …`).
+- A `url` on a compose service (`http://shop:3000/...`) is sent to the port the service
+  publishes on 127.0.0.1, so that service must list the port in `ports:`. Connection errors are
+  retried until the timeout (the app may still be starting).
+- Order: the app, Mailpit and the orchestrator start, then `run.setup`, then the testers. A phase
+  `setup` runs when its `waitFor` events are there, just before the tester starts it; its
+  `teardown` runs when the phase ends. `run.teardown` runs once the orchestrator is done.
+- A failed `run.setup` stops the run before any tester starts. A failed phase `setup` skips the
+  phase (and releases whoever waits for its events). Each phase's setup or teardown must finish
+  within 4 minutes.
+- Header values are masked in `scenario.json`; use `${VAR}` for tokens.
+
+Scenario files run commands on your machine: only run scenarios you trust.
+
+### Secure contexts on plain http
+
+A compose service is served over plain http under its service name (`http://shop:3000`), which
+the browser does not count as a secure context: `crypto.randomUUID`, service workers, the
+clipboard API and some cookies fail there, while they work on https and on `localhost`. List
+such origins in `target.secureOrigins` (each must also be in `allowedOrigins`): the browser
+treats them as secure (Chromium's `--unsafely-treat-insecure-origin-as-secure`). The other way
+is an https target: an external https site through the egress proxy (see below).
+
+### External sites and third-party hosts (Stripe)
+
+Testers have no internet access. Two settings open exact holes, both through the egress proxy
+(the browsers' only route out: https tunnels to the listed hosts, nothing else):
+
+- **An external target**: put its origin in `allowedOrigins` (`https://staging.example.com`). An
+  origin that is not a service of the compose file is external; it must be https. `target.compose`
+  is then optional.
+- **Third-party hosts** the pages load: `egressHosts`, exact host names (no wildcards, they are
+  also added to the browser's allowed origins). `stripe` is a preset for Stripe.js, Checkout and
+  3-D Secure in test mode: `js.stripe.com`, `api.stripe.com`, `checkout.stripe.com`,
+  `hooks.stripe.com`, `m.stripe.network`, `m.stripe.com`, `q.stripe.com`, `r.stripe.com`,
+  `b.stripecdn.com`, `errors.stripe.com`. Add others if a run shows blocked requests (the proxy
+  logs every refusal).
+
+```yaml
+target:
+  allowedOrigins: [https://staging.example.com]
+  egressHosts: [stripe]
+```
+
+Use Stripe test keys only (test cards such as `4242 4242 4242 4242` can go in a persona). Stripe
+webhooks go from Stripe to your app, not through the testers: for an app in the compose file,
+run `stripe listen --forward-to <service>:<port>/<path>` as a compose service of the app (app
+services have internet access).
+
 The app compose file is a normal compose file. Its services join the run's sandbox network,
 so testers reach them by service name (`http://shop:3000`). Use a reset-able environment: a
 fresh container, a seeded database, Stripe in test mode.
+
+### Format changes
+
+The format is versioned with this README. Every change so far is additive: older scenarios load
+unchanged.
+
+| Version | Change                                                                                       |
+| ------- | -------------------------------------------------------------------------------------------- |
+| 0.2     | `target.egressHosts`; external https origins in `allowedOrigins` (`target.compose` optional) |
+| 0.2     | `run: { maxBudgetUsd, setup, teardown }`                                                     |
+| 0.2     | per phase: `expect`, `setup`, `teardown`                                                     |
+| 0.2     | `waitFor` items may be `{ event, sameKeyAs }` (a plain event name still works)               |
+| 0.2     | scenarios with circular waits are refused at load time                                       |
+| 0.2     | `target.secureOrigins`; YAML merge keys (`<<: *anchor`)                                      |
+| 0.1     | first version                                                                                |
 
 ## Writing a persona
 
@@ -197,19 +328,28 @@ covered.
 
 - **The API credential never enters a tester container.** The orchestrator holds it and
   relays `/v1/messages` calls to the Anthropic API, adding the credential itself; testers get
-  `ANTHROPIC_BASE_URL` pointing at the relay and a placeholder key. The real value is passed
+  `ANTHROPIC_BASE_URL` pointing at the relay and their run token as a placeholder. The real value is passed
   through from your shell by docker compose and never written in `runs/`.
+- **The orchestrator's API needs a token.** The CLI makes a random token per tester for each
+  run and passes it through the environment. A tester can only emit its own declared events,
+  report its own phases and cost, and read its own inbox; marking a container as stopped and
+  running setup or teardown need the CLI's admin token. The same token is the tester's
+  placeholder API credential: the relay refuses a call without a tester token, so the app under
+  test or any other container cannot spend your credential.
 - **Network.** Testers sit on an internal Docker network with no route out: their browsers
-  reach the app and Mailpit only. Playwright MCP's `--allowed-origins` filters again in the
-  browser (Playwright itself says it is not a security boundary; the network is). `file://`
-  URLs are blocked. Published ports (Mailpit, the app, noVNC) bind to `127.0.0.1`.
+  reach the app, and the egress proxy when the scenario has external origins or `egressHosts`.
+  The proxy only opens https tunnels to those exact hosts. Playwright MCP's `--allowed-origins`
+  filters again in the browser (Playwright itself says it is not a security boundary; the
+  network is). `file://` URLs are blocked. Published ports (Mailpit, the orchestrator, the app,
+  noVNC) bind to `127.0.0.1`.
 - **Tools.** An explicit list of browser tools; `browser_evaluate` and
   `browser_run_code_unsafe` are refused. No shell, no web fetch, no web search. File reads are
   limited to the persona and the tester's own output folder, file writes to `memory/`.
 - **Isolation between testers.** Each container mounts only its own output folder and its own
-  persona (read-only except `memory/`), and receives only its own part of the scenario. The
-  mailbox tools only read the tester's own address. Mailpit's HTTP API itself has no access
-  control, so a compromised browser could still read other inboxes through it.
+  persona (read-only except `memory/`), and receives only its own part of the scenario (without
+  setup or teardown steps). Mailpit's web UI and API need a per-run password that only the
+  orchestrator and you have; a tester reads its own address through the orchestrator, and can
+  only mail the other testers.
 - **Credentials.** The agent never sees credential values: it types their names and Playwright
   MCP fills in the values, which are masked in everything the agent reads back. Values reach
   the container through an environment variable, not a file in `runs/`. The memory prompt
@@ -220,8 +360,13 @@ covered.
   `no-new-privileges`, 2 GB of memory and 512 processes at most. Chromium runs without its own
   sandbox; the container is the sandbox.
 - **Caps per tester**: turns, minutes and dollars. After a turn cap, the tester gets a few
-  more turns to write its report. After a duration or budget cap it stops at once and the report
-  is rebuilt from its live observations. The orchestrator has a global deadline on top.
+  more turns to write its report. After a duration or budget cap it stops at the end of its
+  current model call (30 s at most) and the report is rebuilt from its live observations; its
+  spend so far still counts in the total. The orchestrator has a global deadline on top.
+- **Cap per run** (`run.maxBudgetUsd`): each tester reports its spend after every model turn
+  that ends; once the total reaches the cap, the relay refuses every further model call and the
+  testers stop as above. The total can overshoot by the turns in progress when the cap is hit,
+  each bounded by its tester's own `maxBudgetUsd`.
 
 ## Cost
 
@@ -235,27 +380,30 @@ Set `maxBudgetUsd` to bound it.
 
 ### Measured run
 
-A real run of `pnpm test:demo` (2026-12-11, Claude Sonnet 5.5, 2 testers, 3 phases). It ran on
-a Claude subscription token, so the dollar amounts are the SDK's estimate of the same run with an
-API key:
+A real run of `pnpm test:demo` (2026-12-11, Claude Sonnet 5.5, 2 testers, 3 phases, run budget
+$3). It ran on a Claude subscription token, so the dollar amounts are the SDK's estimate of the
+same run with an API key:
 
-| Tester            | Phases           | Turns | Cost      | Duration |
-| ----------------- | ---------------- | ----- | --------- | -------- |
-| claire (customer) | order, follow-up | 31    | $0.12     | 1.0 min  |
-| marc (merchant)   | process-order    | 31    | $0.12     | 0.8 min  |
-| **Total**         |                  | 62    | **$0.24** | 1.0 min  |
+| Tester            | Phases                               | Turns | Cost      | Duration |
+| ----------------- | ------------------------------------ | ----- | --------- | -------- |
+| claire (customer) | order: passed, follow-up: **failed** | 26    | $0.11     | 0.8 min  |
+| marc (merchant)   | process-order: passed                | 26    | $0.10     | 0.7 min  |
+| **Total**         |                                      | 52    | **$0.21** | 0.9 min  |
 
-Claire ordered two mugs and emitted `order.placed`. That unlocked Marc's phase: he logged in
-with the code from his email, uploaded the invoice and shipped the order. Then he emitted
-`order.shipped`, which unlocked Claire's follow-up phase. She found one of the two planted bugs:
-the tracking link in the shipping email has no token.
+The run setup reset the shop through its published port. Claire ordered two mugs and emitted
+`order.placed` with the key `1001`. That unlocked Marc's phase: he logged in with the code from
+his email, uploaded the invoice and shipped the order, then emitted `order.shipped` with the
+same key, which unlocked Claire's follow-up phase (she waits for the key of her own order). The
+expected results caught one of the two planted bugs: "The tracking link opens the order and
+shows Shipped" is not met, with the evidence "the email link /orders/1001 returned 403 Access
+denied", so the run result is `FAILED` and the CLI exits with 1.
 
 | Claire follows the shipping email                      | Marc ships the order                                |
 | ------------------------------------------------------ | --------------------------------------------------- |
 | ![Access denied](docs/demo-run/claire-03-tracking.png) | ![Order shipped](docs/demo-run/marc-02-shipped.png) |
 
-The same runs also show the limits. Nobody found the other planted bug (quantity 0 accepted).
-In this run Claire reported the invoice as "a blank page": headless Chromium has no PDF viewer,
+The runs also show the limits. Nobody found the other planted bug (quantity 0 accepted).
+In an earlier run Claire reported the invoice as "a blank page": headless Chromium has no PDF viewer,
 so that is a false positive. In an earlier run, Marc reported a missing "Saved." banner that
 his own screenshot shows. Budget for longer scenarios accordingly: a few dollars per tester for
 a 15-minute session.
@@ -272,12 +420,16 @@ a 15-minute session.
 - **Live mode** (`live: true`) publishes a noVNC port per tester (on 127.0.0.1, no password),
   which puts the tester on the egress network: the browser filter still applies but the network
   one does not. The CLI warns when it is on.
-- Events can only be awaited if a phase declares them in `emits`. A cycle of waits (A waits
-  for B, B waits for A) is not detected at load time; it ends at the time caps.
+- Events can only be awaited if a phase declares them in `emits`. Circular waits are refused at
+  load time; a correlated wait whose event comes with another key still ends at the time caps.
 - The `timeline/` export maps agent actions to generic session events; it has no network
   log, console log or video.
-- The target app must run in the compose file and be reachable over plain HTTP. Pages that
-  load third-party scripts (Stripe, analytics) cannot reach them from the sandbox yet.
+- An external target must be https. Its emails go wherever its SMTP server sends them, not to
+  the run's Mailpit: the mail tools only see mail from apps in the compose file (or a staging
+  site whose SMTP points to a Mailpit you run).
+- Third-party hosts must be listed one by one (`egressHosts`); a page that loads an unlisted host
+  (analytics, fonts) gets a blocked request, which the tester may report.
+- Expected results are judged by the tester, not by code: same caveats as its bug reports.
 
 ## Development
 
@@ -294,6 +446,8 @@ Layout:
 src/cli.ts                    pnpm ai-testers run <scenario.yaml>
 src/scenario.ts               scenario format (Zod) and loading
 src/compose.ts                generates the run's compose file
+src/steps.ts                  setup and teardown steps (run by the CLI)
+src/egress.ts                 egress proxy (https tunnels to listed hosts)
 src/orchestrator/             event bus, HTTP API, API relay, summary
 src/tester/                   agent runner, prompts, tools, Mailpit client, exports
 examples/demo-shop/           demo app, personas and scenario

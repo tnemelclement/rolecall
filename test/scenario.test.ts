@@ -84,7 +84,6 @@ test('the demo compose isolates testers and keeps credentials out of them', () =
   assert.deepEqual(claire?.networks, ['sandbox'])
   // Real key: only in the orchestrator, passed through (null), never written.
   assert.equal(compose.services.orchestrator?.environment?.ANTHROPIC_API_KEY, null)
-  assert.match(String(claire?.environment?.ANTHROPIC_API_KEY), /placeholder/)
   assert.equal(claire?.environment?.ANTHROPIC_BASE_URL, 'http://orchestrator:4002')
   // Own output folder, persona read-only, memory writable; nothing else.
   assert.deepEqual(claire?.volumes, [
@@ -96,13 +95,21 @@ test('the demo compose isolates testers and keeps credentials out of them', () =
   assert.deepEqual(compose.services.mailpit?.ports, ['127.0.0.1::8025'])
   assert.deepEqual(compose.services.shop?.ports, ['127.0.0.1::3000'])
   assert.match(String(claire?.environment?.TESTER_SECRETS), /^\$\{AIT_SECRETS_CLAIRE/)
+  // Bus token: the tester's own, from the environment; the same value stands in for the key.
+  assert.equal(claire?.environment?.TESTER_TOKEN, `\${AIT_TOKEN_CLAIRE}`)
+  assert.equal(claire?.environment?.ANTHROPIC_API_KEY, `\${AIT_TOKEN_CLAIRE}`)
+  // Mailpit is locked; only the orchestrator gets its password and the tokens.
+  assert.equal(compose.services.mailpit?.environment?.MP_UI_AUTH, `\${AIT_MAILPIT_AUTH}`)
+  assert.equal(compose.services.orchestrator?.environment?.AIT_MAILPIT_AUTH, `\${AIT_MAILPIT_AUTH}`)
+  assert.doesNotMatch(JSON.stringify(claire), /AIT_MAILPIT_AUTH|AIT_TOKENS|AIT_ADMIN/)
+  assert.deepEqual(compose.services.orchestrator?.ports, ['127.0.0.1::4000'])
 })
 
-test('with a subscription token, testers get a placeholder token, not a key', () => {
+test('with a subscription token, testers get their bus token as a placeholder token, not a key', () => {
   const s = loadScenario('examples/demo-shop/scenario.yaml')
   const compose = buildCompose(s, '/tmp/run', 'p', { credential: 'oauthToken' }) as Compose
   const env = compose.services['tester-marc']?.environment ?? {}
   assert.equal(env.ANTHROPIC_API_KEY, undefined)
-  assert.match(String(env.CLAUDE_CODE_OAUTH_TOKEN), /placeholder/)
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, `\${AIT_TOKEN_MARC}`)
   assert.equal(compose.services.orchestrator?.environment?.CLAUDE_CODE_OAUTH_TOKEN, null)
 })

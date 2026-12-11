@@ -2,15 +2,21 @@
  * In-memory event bus. Testers emit named events and wait for them; the bus knows which tester
  * promised which event, so a waiter is released with an error as soon as every tester that could
  * emit the event has finished without emitting it (no silent deadlock).
+ *
+ * An event can carry a `key` (an order number): a waiter that gives a key only gets the event
+ * with that key, so two customers each get the shipping notice of their own order.
  */
 
-export type BusEvent = { name: string; from: string; data: unknown; at: string }
+export type BusEvent = { name: string; from: string; key?: string; data: unknown; at: string }
+
+/** An awaited event; `key` set means "only the occurrence with this key". */
+export type WantedEvent = { name: string; key?: string }
 
 export type WaitResult =
   | { ok: true; events: BusEvent[] }
   | { ok: false; reason: 'timeout' | 'never'; missing: string[] }
 
-type Waiter = { names: string[]; resolve: (r: WaitResult) => void; timer: NodeJS.Timeout }
+type Waiter = { wanted: WantedEvent[]; resolve: (r: WaitResult) => void; timer: NodeJS.Timeout }
 
 export class Bus {
   readonly events: BusEvent[] = []
@@ -26,8 +32,14 @@ export class Bus {
     this.emitters = emitters
   }
 
-  emit(name: string, from: string, data: unknown): BusEvent {
-    const event = { name, from, data, at: new Date().toISOString() }
+  emit(name: string, from: string, data: unknown, key?: string): BusEvent {
+    const event: BusEvent = {
+      name,
+      from,
+      ...(key ? { key } : {}),
+      data,
+      at: new Date().toISOString(),
+    }
     this.events.push(event)
     this.settle()
     return event
@@ -45,15 +57,15 @@ export class Bus {
     this.settle()
   }
 
-  /** Resolves when all `names` have been emitted at least once (latest occurrence returned). */
-  wait(names: string[], timeoutMs: number): Promise<WaitResult> {
+  /** Resolves when every wanted event has been emitted at least once (latest occurrence returned). */
+  wait(wanted: WantedEvent[], timeoutMs: number): Promise<WaitResult> {
     return new Promise((resolve) => {
       const waiter: Waiter = {
-        names,
+        wanted,
         resolve,
         timer: setTimeout(() => {
           this.waiters = this.waiters.filter((w) => w !== waiter)
-          resolve({ ok: false, reason: 'timeout', missing: this.missing(names) })
+          resolve({ ok: false, reason: 'timeout', missing: this.missing(wanted).map(label) })
         }, timeoutMs),
       }
       this.waiters.push(waiter)
@@ -61,8 +73,12 @@ export class Bus {
     })
   }
 
-  private missing(names: string[]): string[] {
-    return names.filter((n) => !this.events.some((e) => e.name === n))
+  private find(w: WantedEvent): BusEvent | undefined {
+    return this.events.findLast((e) => e.name === w.name && (!w.key || e.key === w.key))
+  }
+
+  private missing(wanted: WantedEvent[]): WantedEvent[] {
+    return wanted.filter((w) => !this.find(w))
   }
 
   /** An event is impossible when it has not happened and none of its emitters can still emit it. */
@@ -73,14 +89,12 @@ export class Bus {
 
   private settle(): void {
     this.waiters = this.waiters.filter((w) => {
-      const missing = this.missing(w.names)
+      const missing = this.missing(w.wanted)
       let result: WaitResult | undefined
-      if (missing.length === 0) {
-        const events = w.names.map((n) => this.events.findLast((e) => e.name === n) as BusEvent)
-        result = { ok: true, events }
-      } else if (missing.some((n) => this.impossible(n))) {
-        result = { ok: false, reason: 'never', missing }
-      }
+      if (missing.length === 0)
+        result = { ok: true, events: w.wanted.map((x) => this.find(x) as BusEvent) }
+      else if (missing.some((m) => this.impossible(m.name)))
+        result = { ok: false, reason: 'never', missing: missing.map(label) }
       if (!result) return true
       clearTimeout(w.timer)
       w.resolve(result)
@@ -88,3 +102,5 @@ export class Bus {
     })
   }
 }
+
+const label = (w: WantedEvent) => (w.key ? `${w.name} (key ${w.key})` : w.name)

@@ -39,17 +39,54 @@ export function extractOtp(text: string): string | null {
   return text.match(/(?<![\d-])\d{6}(?![\d-])/)?.[0] ?? null
 }
 
-export class Mailbox {
+/** What the tester tools need from a mailbox. */
+export type MailReader = {
+  readonly address: string
+  list(limit?: number): Promise<MailSummary[]>
+  read(id: string): Promise<Mail>
+  send(to: string, subject: string, text: string): Promise<void>
+}
+
+/** Polls until a mail matching `subjectContains` (or any new mail) arrives. */
+export async function waitForMail(
+  box: MailReader,
+  subjectContains: string,
+  timeoutMs: number,
+  since: Date,
+): Promise<Mail | null> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const match = (await box.list()).find(
+      (m) =>
+        new Date(m.date) >= since &&
+        m.subject.toLowerCase().includes(subjectContains.toLowerCase()),
+    )
+    if (match) return box.read(match.id)
+    await new Promise((r) => setTimeout(r, 2000))
+  }
+  return null
+}
+
+/**
+ * Mailpit client for one address. Runs in the orchestrator, the only holder of Mailpit's
+ * password: testers go through the orchestrator's /mail routes, scoped to their own address.
+ */
+export class Mailbox implements MailReader {
   private readonly baseUrl: string
+  private readonly auth: string | undefined
   readonly address: string
 
-  constructor(baseUrl: string, address: string) {
+  /** @param auth Mailpit's "user:password" */
+  constructor(baseUrl: string, address: string, auth?: string) {
     this.baseUrl = baseUrl
     this.address = address
+    this.auth = auth ? `Basic ${Buffer.from(auth).toString('base64')}` : undefined
   }
 
-  private async api<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${this.baseUrl}/api/v1${path}`, init)
+  private async api<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const headers = new Headers(init.headers)
+    if (this.auth) headers.set('authorization', this.auth)
+    const res = await fetch(`${this.baseUrl}/api/v1${path}`, { ...init, headers })
     if (!res.ok) throw new Error(`Mailpit ${path}: HTTP ${res.status} ${await res.text()}`)
     return (await res.json()) as T
   }
@@ -85,21 +122,6 @@ export class Mailbox {
       links: extractLinks(m.Text, m.HTML),
       otp: extractOtp(m.Text || m.HTML.replace(/<[^>]+>/g, ' ')),
     }
-  }
-
-  /** Polls until a mail matching `subjectContains` (or any new mail) arrives. */
-  async waitFor(subjectContains: string, timeoutMs: number, since: Date): Promise<Mail | null> {
-    const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      const match = (await this.list()).find(
-        (m) =>
-          new Date(m.date) >= since &&
-          m.subject.toLowerCase().includes(subjectContains.toLowerCase()),
-      )
-      if (match) return this.read(match.id)
-      await new Promise((r) => setTimeout(r, 2000))
-    }
-    return null
   }
 
   async send(to: string, subject: string, text: string): Promise<void> {
