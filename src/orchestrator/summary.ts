@@ -3,14 +3,47 @@ import { join } from 'node:path'
 import type { ResolvedScenario } from '../scenario.ts'
 import type { BusEvent } from './bus.ts'
 
+export type PhaseResult = {
+  id: string
+  state: string
+  /** Set when the phase has expected results. */
+  verdict?: 'passed' | 'failed' | 'not judged'
+  expectations?: { expectation: string; met: boolean; evidence: string }[]
+}
+
 export type TesterResult = {
   status: 'completed' | 'failed' | 'capped'
   costUsd: number
   turns: number
   durationMs: number
-  phases: { id: string; state: string }[]
+  phases: PhaseResult[]
   error?: string
 }
+
+/** Passed when every expected result was met, failed when one was not, else not judged. */
+export function phaseVerdict(
+  expect: string[],
+  results: { expectation: string; met: boolean; evidence: string }[],
+): Pick<PhaseResult, 'verdict' | 'expectations'> {
+  if (!expect.length) return {}
+  const expectations = expect.map(
+    (expectation) =>
+      results.findLast((r) => r.expectation === expectation) ?? {
+        expectation,
+        met: false,
+        evidence: 'not judged by the tester',
+      },
+  )
+  const judged = expect.every((e) => results.some((r) => r.expectation === e))
+  const verdict = expectations.every((e) => e.met) ? 'passed' : judged ? 'failed' : 'not judged'
+  return { verdict, expectations }
+}
+
+/** A run fails when a tester failed or a phase's expected results were not met. */
+export const runFailed = (results: TesterResult[]): boolean =>
+  results.some(
+    (r) => r.status === 'failed' || r.phases.some((p) => p.verdict && p.verdict !== 'passed'),
+  )
 
 /** Returns the body of a `## <title>` section of a Markdown document, or ''. */
 export function section(markdown: string, title: RegExp): string {
@@ -43,7 +76,8 @@ export function renderSummary(input: {
     `- Started: ${input.startedAt.toISOString()}`,
     `- Duration: ${minutes(input.endedAt.getTime() - input.startedAt.getTime())}`,
     `- Model: ${scenario.model}`,
-    `- Total cost: $${total.toFixed(2)}`,
+    `- Total cost: $${total.toFixed(2)}${scenario.run.maxBudgetUsd ? ` (run budget $${scenario.run.maxBudgetUsd})` : ''}`,
+    `- Result: ${runFailed([...results.values()]) || results.size < scenario.testers.length ? 'FAILED' : 'passed'}`,
     `- End: ${input.reason}`,
     '',
     '## Testers',
@@ -57,15 +91,29 @@ export function renderSummary(input: {
       out.push(`| ${t.id} | did not finish | | | | | [report](${t.id}/report.md) |`)
       continue
     }
-    const phases = r.phases.map((p) => `${p.id}: ${p.state}`).join(', ')
+    const phases = r.phases
+      .map((p) => `${p.id}: ${p.state}${p.verdict ? `, **${p.verdict}**` : ''}`)
+      .join(', ')
     out.push(
       `| ${t.id} | ${r.status}${r.error ? ` (${r.error})` : ''} | ${phases} | ${r.turns} | $${r.costUsd.toFixed(2)} | ${minutes(r.durationMs)} | [report](${t.id}/report.md) |`,
     )
   }
+  const judged = [...results].flatMap(([id, r]) =>
+    r.phases.filter((p) => p.expectations).map((p) => ({ id, p })),
+  )
+  if (judged.length) out.push('', '## Expected results', '')
+  for (const { id, p } of judged) {
+    out.push(`### ${id}/${p.id}: ${p.verdict}`, '')
+    for (const e of p.expectations ?? [])
+      out.push(`- ${e.met ? '✅' : '❌'} ${e.expectation}: ${e.evidence}`)
+    out.push('')
+  }
   out.push('', '## Events', '')
   if (events.length === 0) out.push('No event emitted.')
   for (const e of events)
-    out.push(`- ${e.at.slice(11, 19)} **${e.name}** from ${e.from} ${JSON.stringify(e.data)}`)
+    out.push(
+      `- ${e.at.slice(11, 19)} **${e.name}** from ${e.from}${e.key ? ` (key ${e.key})` : ''} ${JSON.stringify(e.data)}`,
+    )
   for (const [title, pattern] of [
     ['Bugs', /bug/i],
     ['UX frictions', /friction/i],

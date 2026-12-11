@@ -9,15 +9,14 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { type CanUseTool, query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
-import type { BusEvent } from '../orchestrator/bus.ts'
-import type { TesterResult } from '../orchestrator/summary.ts'
-import { type TesterConfig, testerEmail } from '../scenario.ts'
-import { waitForEvents } from './bus-client.ts'
+import type { BusEvent, WantedEvent } from '../orchestrator/bus.ts'
+import { type PhaseResult, phaseVerdict, type TesterResult } from '../orchestrator/summary.ts'
+import { type Phase, type TesterConfig, testerEmail } from '../scenario.ts'
+import { OrchestratorClient } from './bus-client.ts'
 import { exportTimeline, type TimelineEntry } from './export.ts'
-import { Mailbox } from './mail.ts'
 import { BLOCKED_BROWSER_TOOLS, isToolAllowed, secretsDotenv } from './policy.ts'
 import { phasePrompt, reportPrompt, systemPrompt } from './prompt.ts'
-import { type Observation, testerTools } from './tools.ts'
+import { type ExpectationResult, type Observation, testerTools } from './tools.ts'
 
 /**
  * One tester: plays its phases in a single Agent SDK session (streaming input), waits for the
@@ -29,13 +28,17 @@ import { type Observation, testerTools } from './tools.ts'
 const testerId = process.env.TESTER_ID ?? 'unknown'
 const outDir = process.env.RUN_DIR ?? '/run-out'
 const personaDir = process.env.PERSONA_DIR ?? '/persona'
-const orchestratorUrl = process.env.ORCHESTRATOR_URL ?? 'http://orchestrator:4000'
+const orchestrator = new OrchestratorClient(
+  process.env.ORCHESTRATOR_URL ?? 'http://orchestrator:4000',
+  process.env.TESTER_TOKEN ?? '',
+)
 const memoryDir = join(personaDir, 'memory')
 const playwrightDir = join(outDir, 'playwright')
 const shotsDir = join(outDir, 'screenshots')
 const uploadsDir = join(outDir, 'uploads')
 const transcriptFile = join(outDir, 'transcript.jsonl')
 const secretsFile = '/tmp/ai-testers-secrets.env'
+const playwrightConfig = '/tmp/ai-testers-playwright.json'
 
 const startedAt = Date.now()
 const elapsed = () => Date.now() - startedAt
@@ -49,9 +52,25 @@ let turns = 0
 let costUsd = 0
 let lastText = ''
 let reportFrom: number | undefined
-const phases: TesterResult['phases'] = []
+const phases: PhaseResult[] = []
 const abort = new AbortController()
 const stopped = () => status !== 'completed' || abort.signal.aborted
+const emittedKeys = new Map<string, string>()
+let current: { phase: Phase; results: ExpectationResult[] } | undefined
+let interrupt: (() => Promise<unknown>) | undefined
+/** Set by a duration or run-budget stop: no more model calls, the report is rebuilt locally. */
+let noReport = false
+
+/** Stops the agent at the end of its current model call, so its cost is still reported. */
+function stop(as: TesterResult['status'], why: string): void {
+  if (status !== 'completed') return
+  status = as
+  failure = why
+  noReport = true
+  interrupt?.().catch(() => {})
+  // An interrupt waits for the call in progress; give it 30 s, then cut.
+  setTimeout(() => abort.abort(), 30_000).unref()
+}
 
 const listFiles = (dir: string) =>
   existsSync(dir)
@@ -60,12 +79,16 @@ const listFiles = (dir: string) =>
         .map((f) => join(dir, f))
     : []
 
-const post = (path: string, payload: unknown) =>
-  fetch(`${orchestratorUrl}${path}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
+type PhaseReply = { ok: boolean; error?: string; stop?: string }
+
+/** Phase progress. The orchestrator runs the phase's setup or teardown before it answers. */
+async function phaseState(payload: Record<string, unknown>): Promise<PhaseReply> {
+  const reply = await orchestrator
+    .call<PhaseReply>(`/testers/${testerId}/phase`, payload)
+    .catch((error: unknown): PhaseReply => ({ ok: true, error: String(error) }))
+  if (reply.stop) stop('capped', reply.stop)
+  return reply
+}
 
 const canUseTool: CanUseTool = async (name, input) =>
   isToolAllowed(name, input, { persona: personaDir, out: outDir, memory: memoryDir })
@@ -88,27 +111,51 @@ async function* conversation(c: TesterConfig): AsyncGenerator<SDKUserMessage> {
       phases.push({ id: phase.id, state: 'skipped' })
       continue
     }
+    const skip = async (note: string) => {
+      phases.push({ id: phase.id, state: `skipped (${note})` })
+      await phaseState({ phase: phase.id, state: 'skipped', note })
+    }
     let events: BusEvent[] = []
     if (phase.waitFor.length) {
-      await post(`/testers/${testerId}/phase`, { phase: phase.id, state: 'waiting' })
+      const wanted: WantedEvent[] = phase.waitFor.map((w) => ({
+        name: w.event,
+        key: w.sameKeyAs ? emittedKeys.get(w.sameKeyAs) : undefined,
+      }))
+      const unkeyed = phase.waitFor.find((w, i) => w.sameKeyAs && !wanted[i]?.key)
+      if (unkeyed) {
+        await skip(`never: you did not emit ${unkeyed.sameKeyAs}, so there is no key to match`)
+        continue
+      }
+      await phaseState({ phase: phase.id, state: 'waiting' })
       const remaining = Math.max(c.limits.maxMinutes * 60_000 - elapsed(), 1)
-      const wait = await waitForEvents(orchestratorUrl, phase.waitFor, remaining)
+      const wait = await orchestrator.wait(wanted, remaining)
       if (!wait.ok) {
-        const note = `${wait.reason}: ${wait.missing.join(', ')}`
-        phases.push({ id: phase.id, state: `skipped (${note})` })
-        await post(`/testers/${testerId}/phase`, { phase: phase.id, state: 'skipped', note })
+        await skip(`${wait.reason}: ${wait.missing.join(', ')}`)
         continue
       }
       events = wait.events
     }
-    await post(`/testers/${testerId}/phase`, { phase: phase.id, state: 'running' })
+    const started = await phaseState({ phase: phase.id, state: 'starting' })
+    if (!started.ok || stopped()) {
+      await skip(started.ok ? (failure ?? status) : `setup failed: ${started.error}`)
+      continue
+    }
+    await phaseState({ phase: phase.id, state: 'running' })
     timeline.push({ t: elapsed(), kind: 'marker', text: `Phase ${phase.id}` })
+    current = { phase, results: [] }
     yield userMessage(phasePrompt(phase, events))
     await nextResult()
-    phases.push({ id: phase.id, state: stopped() ? status : 'done' })
-    await post(`/testers/${testerId}/phase`, { phase: phase.id, state: 'done' })
+    const result: PhaseResult = {
+      id: phase.id,
+      state: stopped() ? status : 'done',
+      ...phaseVerdict(phase.expect, current.results),
+    }
+    current = undefined
+    phases.push(result)
+    const done = await phaseState({ ...result, phase: phase.id, state: 'done' })
+    if (!done.ok) result.state += ` (teardown failed: ${done.error})`
   }
-  if (abort.signal.aborted) return
+  if (abort.signal.aborted || noReport) return
   reportFrom = turns
   yield userMessage(reportPrompt(memoryDir, c.language))
   await nextResult()
@@ -130,13 +177,22 @@ async function main(): Promise<void> {
   // The notes are written by the agent: never commit them, wherever the persona folder lives.
   writeFileSync(join(memoryDir, '.gitignore'), '*\n')
 
+  // Chromium flags have no Playwright MCP option of their own: they go in its config file.
+  if (c.secureOrigins.length)
+    writeFileSync(
+      playwrightConfig,
+      JSON.stringify({
+        browser: {
+          launchOptions: {
+            args: [`--unsafely-treat-insecure-origin-as-secure=${c.secureOrigins.join(',')}`],
+          },
+        },
+      }),
+    )
   const secrets = JSON.parse(process.env.TESTER_SECRETS || '{}') as Record<string, string>
   writeFileSync(secretsFile, secretsDotenv(secrets), { mode: 0o600 })
 
-  const mailbox = new Mailbox(
-    process.env.MAILPIT_URL ?? 'http://mailpit:8025',
-    testerEmail(c.tester),
-  )
+  const mailbox = orchestrator.mailbox(testerEmail(c.tester))
   const memoryFile = join(memoryDir, 'notes.md')
   const prompt = systemPrompt({
     config: c,
@@ -146,17 +202,13 @@ async function main(): Promise<void> {
     email: mailbox.address,
     peers: c.peers,
   })
-  const deadline = setTimeout(() => {
-    status = 'capped'
-    failure = `duration cap of ${c.limits.maxMinutes} min reached`
-    abort.abort()
-  }, c.limits.maxMinutes * 60_000)
 
   // The browser gets neither credentials nor secrets in its environment.
   const browserEnv = Object.fromEntries(
     Object.entries(process.env).filter(
       (e): e is [string, string] =>
-        e[1] !== undefined && !/^(anthropic_|claude_code_oauth|tester_secrets)/i.test(e[0]),
+        e[1] !== undefined &&
+        !/^(anthropic_|claude_code_oauth|tester_secrets|tester_token)/i.test(e[0]),
     ),
   )
   const playwrightArgs = [
@@ -171,6 +223,11 @@ async function main(): Promise<void> {
     `--output-dir=${playwrightDir}`,
     `--allowed-origins=${c.allowedOrigins.join(';')}`,
     '--viewport-size=1280x800',
+    ...(c.secureOrigins.length ? [`--config=${playwrightConfig}`] : []),
+    // External origins and third-party hosts go through the egress proxy; app services do not.
+    ...(c.proxy
+      ? [`--proxy-server=${c.proxy.server}`, `--proxy-bypass=${c.proxy.bypass.join(',')}`]
+      : []),
     ...(c.live ? [] : ['--headless']),
   ]
   const q = query({
@@ -190,17 +247,25 @@ async function main(): Promise<void> {
       mcpServers: {
         playwright: { command: 'node', args: playwrightArgs, env: browserEnv },
         tester: testerTools({
-          testerId,
-          orchestratorUrl,
+          orchestrator,
           mailbox,
           peers: c.peers,
           emits: [...new Set(c.tester.phases.flatMap((p) => p.emits))],
+          keyedEvents: c.keyedEvents,
+          emittedKeys,
+          expectations: () => current?.phase.expect ?? [],
+          onExpectations: (results) => current?.results.push(...results),
           observations,
           startedAt,
         }),
       },
     },
   })
+  interrupt = () => q.interrupt()
+  const deadline = setTimeout(
+    () => stop('capped', `duration cap of ${c.limits.maxMinutes} min reached`),
+    c.limits.maxMinutes * 60_000,
+  )
 
   try {
     for await (const msg of q) {
@@ -227,10 +292,18 @@ async function main(): Promise<void> {
       }
       if (msg.type === 'result') {
         costUsd = msg.total_cost_usd
+        // The orchestrator adds up all testers against the run budget.
+        orchestrator
+          .call<{ stop?: string }>(`/testers/${testerId}/cost`, { costUsd })
+          .then((r) => r.stop && stop('capped', r.stop))
+          .catch(() => {})
         if (msg.subtype === 'success' && !msg.is_error) lastText = msg.result || lastText
         else if (status === 'completed') {
-          status = msg.subtype === 'error_max_budget_usd' ? 'capped' : 'failed'
           failure = msg.subtype === 'success' ? msg.result : msg.subtype
+          // The relay refuses calls once the run budget is spent: that is a cap, not a crash.
+          const capped = msg.subtype === 'error_max_budget_usd' || /run budget/.test(failure)
+          status = capped ? 'capped' : 'failed'
+          noReport ||= capped
         }
         turnDone?.()
       }
@@ -260,12 +333,26 @@ function finish(): void {
           .map((o) => `- ${o.text}`)
           .join('\n') || 'None recorded.'
       }\n`
+  const expected = phases.filter((p) => p.expectations)
+  const expectedSection = expected.length
+    ? `\n## Expected results\n\n${expected
+        .map(
+          (p) =>
+            `### ${p.id}: ${p.verdict}\n\n${p.expectations
+              ?.map((e) => `- ${e.met ? '✅' : '❌'} ${e.expectation}: ${e.evidence}`)
+              .join('\n')}`,
+        )
+        .join('\n\n')}\n`
+    : ''
   const header = `# Test report: ${testerId}\n\n| Status | Turns | Cost | Duration |\n|---|---|---|---|\n| ${status}${failure ? ` (${failure})` : ''} | ${turns} | $${costUsd.toFixed(2)} | ${(durationMs / 60_000).toFixed(1)} min |\n`
   const log = observations.length
     ? `\n## Observation log\n\n${observations.map((o) => `- [${Math.round(o.at / 1000)}s] **${o.kind}**: ${o.text}`).join('\n')}\n`
     : ''
   try {
-    writeFileSync(join(outDir, 'report.md'), `${header}\n${report.trim()}\n${log}`)
+    writeFileSync(
+      join(outDir, 'report.md'),
+      `${header}\n${report.trim()}\n${expectedSection}${log}`,
+    )
     for (const file of [...listFiles(playwrightDir), ...listFiles(outDir)].filter((f) =>
       /\.(png|jpe?g)$/i.test(f),
     ))
@@ -283,7 +370,8 @@ function finish(): void {
     console.error(`[${testerId}] could not write the outputs`, error)
   }
   const result: TesterResult = { status, costUsd, turns, durationMs, phases, error: failure }
-  post(`/testers/${testerId}/done`, result)
+  orchestrator
+    .call(`/testers/${testerId}/done`, result)
     .catch((error) => console.error(`[${testerId}] could not reach the orchestrator`, error))
     .finally(() => process.exit(status === 'failed' ? 1 : 0))
 }

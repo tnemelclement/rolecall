@@ -1,18 +1,27 @@
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
-import { waitForEvents } from './bus-client.ts'
-import type { Mailbox } from './mail.ts'
+import type { OrchestratorClient } from './bus-client.ts'
+import { type MailReader, waitForMail } from './mail.ts'
 
 export type Observation = { kind: 'bug' | 'ux' | 'feeling'; text: string; at: number }
 
+/** The tester's verdict on one expected result of the current phase. */
+export type ExpectationResult = { expectation: string; met: boolean; evidence: string }
+
 type ToolContext = {
-  testerId: string
-  orchestratorUrl: string
-  mailbox: Mailbox
+  orchestrator: OrchestratorClient
+  mailbox: MailReader
   /** Addresses of the other testers: the only recipients send_email accepts. */
   peers: Record<string, string>
   /** Event names this tester's phases declare: emit_event refuses any other (typos included). */
   emits: string[]
+  /** Events that need a key (someone waits for "their" occurrence). */
+  keyedEvents: string[]
+  /** Keys this tester emitted, by event name: waitFor sameKeyAs reads them. */
+  emittedKeys: Map<string, string>
+  /** Expected results of the phase in progress (empty: nothing to judge). */
+  expectations: () => string[]
+  onExpectations: (results: ExpectationResult[]) => void
   observations: Observation[]
   startedAt: number
 }
@@ -26,31 +35,31 @@ const text = (value: unknown) => ({
   ],
 })
 
-async function post(url: string, payload: unknown): Promise<unknown> {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  })
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status} ${await res.text()}`)
-  return res.json()
-}
-
 /** The tester's own tools: event bus, mailbox, peer mail and live observations. */
 export function testerTools(ctx: ToolContext) {
-  const { orchestratorUrl, mailbox } = ctx
+  const { orchestrator, mailbox } = ctx
   return createSdkMcpServer({
     name: 'tester',
     version: '0.1.0',
     tools: [
       tool(
         'emit_event',
-        `Tell the other testers that something happened, with useful data such as an order number. Allowed names: ${ctx.emits.join(', ') || 'none'}.`,
-        { name: z.string(), data: z.record(z.string(), z.unknown()).optional() },
-        async ({ name, data }) => {
+        `Tell the other testers that something happened, with useful data such as an order number. Allowed names: ${ctx.emits.join(', ') || 'none'}. \`key\` is the id of the thing it is about (an order number): when you emit about something another tester told you about, reuse the key of their event.${ctx.keyedEvents.length ? ` A key is required for: ${ctx.keyedEvents.join(', ')}.` : ''}`,
+        {
+          name: z.string(),
+          key: z.string().optional(),
+          data: z.record(z.string(), z.unknown()).optional(),
+        },
+        async ({ name, key, data }) => {
           if (!ctx.emits.includes(name))
             return text(`Refused: "${name}" is not one of your events (${ctx.emits.join(', ')})`)
-          return text(await post(`${orchestratorUrl}/events`, { name, from: ctx.testerId, data }))
+          if (!key && ctx.keyedEvents.includes(name))
+            return text(
+              `Refused: "${name}" needs a key (the id of what it is about, e.g. the order number)`,
+            )
+          const event = await orchestrator.call('/events', { name, key, data })
+          if (key) ctx.emittedKeys.set(name, key)
+          return text(event)
         },
       ),
       tool(
@@ -58,10 +67,10 @@ export function testerTools(ctx: ToolContext) {
         'Wait until another tester emits an event. Returns the event data, or why it will not come.',
         { name: z.string(), timeoutSeconds: z.number().int().min(1).max(1800).default(300) },
         async ({ name, timeoutSeconds }) =>
-          text(await waitForEvents(orchestratorUrl, [name], timeoutSeconds * 1000)),
+          text(await orchestrator.wait([{ name }], timeoutSeconds * 1000)),
       ),
       tool('list_events', 'List every event emitted so far in this run.', {}, async () =>
-        text(await (await fetch(`${orchestratorUrl}/events`)).json()),
+        text(await orchestrator.call('/events')),
       ),
       tool(
         'check_inbox',
@@ -85,7 +94,7 @@ export function testerTools(ctx: ToolContext) {
         },
         async ({ subjectContains, timeoutSeconds, sinceMinutesAgo }) => {
           const since = new Date(Date.now() - sinceMinutesAgo * 60_000)
-          const mail = await mailbox.waitFor(subjectContains, timeoutSeconds * 1000, since)
+          const mail = await waitForMail(mailbox, subjectContains, timeoutSeconds * 1000, since)
           return text(mail ?? `No email matching "${subjectContains}" after ${timeoutSeconds}s`)
         },
       ),
@@ -99,6 +108,34 @@ export function testerTools(ctx: ToolContext) {
             return text(`Refused: ${to} is not a tester of this run`)
           await mailbox.send(address, subject, body)
           return text(`Sent to ${address}`)
+        },
+      ),
+      tool(
+        'report_expectations',
+        'Before you say a phase is over, say for each expected result of the phase whether you saw it, with the evidence (what the page or email showed, a screenshot file name).',
+        {
+          results: z.array(
+            z.object({
+              number: z.number().int().min(1).describe('Number of the expected result, from 1'),
+              met: z.boolean(),
+              evidence: z.string(),
+            }),
+          ),
+        },
+        async ({ results }) => {
+          const expected = ctx.expectations()
+          if (!expected.length) return text('This phase has no expected results.')
+          const bad = results.find((r) => !expected[r.number - 1])
+          if (bad) return text(`Refused: there is no expected result number ${bad.number}`)
+          ctx.onExpectations(
+            results.map((r) => ({
+              expectation: expected[r.number - 1] as string,
+              met: r.met,
+              evidence: r.evidence,
+            })),
+          )
+          const missing = expected.filter((_, i) => !results.some((r) => r.number === i + 1))
+          return text(missing.length ? `Noted. Still to judge: ${missing.join(' | ')}` : 'Noted')
         },
       ),
       tool(

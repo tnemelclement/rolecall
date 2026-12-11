@@ -45,6 +45,7 @@ const TESTER_TOOLS = [
   'wait_for_email',
   'send_email',
   'record_observation',
+  'report_expectations',
 ].map((t) => `mcp__tester__${t}`)
 
 const inside = (path: unknown, dir: string) =>

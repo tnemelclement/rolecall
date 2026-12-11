@@ -16,6 +16,13 @@ export function isRelayPath(path: string): boolean {
   return /^\/v1\/messages(\/count_tokens)?(\?.*)?$/.test(path)
 }
 
+/** The credential the tester sent: its bus token, standing in for the API key or OAuth token. */
+export function presentedToken(headers: IncomingHttpHeaders): string {
+  const key = headers['x-api-key']
+  if (typeof key === 'string' && key) return key
+  return headers.authorization?.replace(/^Bearer\s+/i, '') ?? ''
+}
+
 /** Swaps the placeholder credential for the real one and drops hop-by-hop headers. */
 export function relayHeaders(
   headers: IncomingHttpHeaders,
@@ -28,13 +35,27 @@ export function relayHeaders(
   return out
 }
 
-export function startAuthRelay(port: number, credential: Credential): void {
+/**
+ * @param refuse returns why a call must be refused (unknown token, run budget spent), or undefined
+ */
+export function startAuthRelay(
+  port: number,
+  credential: Credential,
+  refuse: (token: string) => string | undefined,
+): void {
   const server = createServer((req, res) => {
     const path = req.url ?? '/'
-    if (req.method !== 'POST' || !isRelayPath(path)) {
-      console.log(`[relay] refused ${req.method} ${path}`)
+    const reason =
+      req.method !== 'POST' || !isRelayPath(path)
+        ? 'Only the Messages API is relayed'
+        : refuse(presentedToken(req.headers))
+    if (reason) {
+      console.log(`[relay] refused ${req.method} ${path}: ${reason}`)
+      // 403, not 429: the SDK retries a 429, and a spent budget will not come back.
       res.writeHead(403, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: { message: 'Only the Messages API is relayed' } }))
+      res.end(
+        JSON.stringify({ type: 'error', error: { type: 'permission_error', message: reason } }),
+      )
       return
     }
     const upstream = request(

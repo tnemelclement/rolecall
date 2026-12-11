@@ -7,14 +7,20 @@ what is **not** covered yet.
 
 ## Known gaps
 
-- **The orchestrator's HTTP API has no authentication.** Any container on the sandbox network
-  can emit an event for another tester or mark a tester as done. It only accepts JSON
-  (so a page cannot post to it with a plain form), and bodies are capped at 64 KB.
-- **Mailpit's API has no access control.** The tester tools only read the tester's own inbox,
-  but a compromised browser on the sandbox network could read every inbox.
-- **The relay spends your credential for anyone on the sandbox network.** It only forwards the
-  Messages API, but a compromised tester can still make model calls with it. The per-tester
-  `maxBudgetUsd` caps the agent, not the relay.
+- **A tester's token is in its container's environment.** It is what the tester uses on the bus
+  and as its placeholder API credential. The agent has no tool that reads its environment, and
+  the browser process does not get it, but a Chromium exploit would: it could then act as that
+  tester (emit its events, read its inbox) and make model calls until the run budget is spent.
+  It cannot act as another tester, read Mailpit directly or run setup steps.
+- **The run budget is checked between model turns.** Testers report their spend each time a
+  turn ends; the relay refuses calls once the total reaches `run.maxBudgetUsd`. Turns in
+  progress at that moment can overshoot it, each within its tester's own `maxBudgetUsd`.
+- **The egress proxy trusts DNS.** It opens tunnels to the listed host names, wherever they
+  resolve. List only hosts you trust; never a host whose content an attacker controls.
+- **Setup and teardown steps run on your machine** with your environment (minus the API
+  credential and the run's tokens). A scenario file is code: only run scenarios you trust.
+- **The orchestrator's port is published on 127.0.0.1** (the CLI needs it for setup and
+  teardown). Every route but `/health` needs a token; local processes can still reach it.
 - **Live mode** puts testers on a network with internet access (see the README).
 - **`--keep`** leaves the orchestrator running with your credential in its environment.
 - **The tester's own process environment** still contains its credential values (passed by

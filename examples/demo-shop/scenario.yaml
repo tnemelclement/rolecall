@@ -10,10 +10,15 @@ target:
   allowedOrigins:
     - http://shop:3000
 
-limits:
+limits: # per tester
   maxTurns: 45
   maxMinutes: 15
   maxBudgetUsd: 2
+
+run:
+  maxBudgetUsd: 3 # all testers together
+  setup: # a clean shop before anyone starts (the CLI calls the shop's published port)
+    - url: http://shop:3000/__test/reset
 
 testers:
   - id: claire
@@ -26,11 +31,17 @@ testers:
           Look around the shop the way you normally would before buying. After ordering, check
           that you received the confirmation email and that it matches what you ordered.
         emits: [order.placed]
+        expect:
+          - The shop shows an order number after checkout
+          - The confirmation email gives the same order number, product, quantity and total
       - id: follow-up
-        waitFor: [order.shipped]
+        # Only the shipping notice of the order Claire placed herself (same key).
+        waitFor: [{ event: order.shipped, sameKeyAs: order.placed }]
         mission: |
           The shop says your order has shipped. Find the shipping email, follow its tracking
           link, check the status, and download the invoice if one is available.
+        expect:
+          - The tracking link opens the order and shows the status "Shipped"
 
   - id: marc
     persona: ./personas/marc
@@ -43,3 +54,5 @@ testers:
           Set it to "In preparation", upload the invoice PDF from your documents, then set it to
           "Shipped" so the customer is told.
         emits: [order.shipped]
+        expect:
+          - The order shows the status "Shipped" and the uploaded invoice
