@@ -17,11 +17,12 @@ import { type TesterResult, writeSummary } from './summary.ts'
  * Every route but /health needs `Authorization: Bearer <token>`: a tester's own token (it can
  * only speak for itself) or the CLI's admin token.
  *
+ *   tester  GET  /start                                           long-poll: has the run started?
  *   tester  POST /events                 { name, key?, data }    emit one of its own events
  *   tester  GET  /events                                          list events
  *   tester  POST /wait                   { wanted, timeoutMs }   long-poll (25 s max per call)
  *   tester  GET  /mail?limit= | /mail/:id                        its own inbox (Mailpit is locked)
- *   tester  POST /mail/send              { to, subject, text }   mail another tester
+ *   tester  POST /mail/send              { to, subject, text }   mail another tester (SMTP)
  *   tester  POST /testers/:id/phase      { phase, state, ... }   progress; runs setup / teardown
  *   tester  POST /testers/:id/cost       { costUsd }             spend so far (run budget)
  *   tester  POST /testers/:id/done       TesterResult            tester finished
@@ -56,8 +57,9 @@ const results = new Map<string, TesterResult>()
 const spent = new Map<string, number>()
 const mailpitUrl = process.env.MAILPIT_URL ?? 'http://mailpit:8025'
 const mailpitAuth = process.env.AIT_MAILPIT_AUTH ?? ''
+const mailpitSmtpPort = Number(process.env.MAILPIT_SMTP_PORT ?? 1025)
 const mailboxOf = (t: ResolvedScenario['testers'][number]) =>
-  new Mailbox(mailpitUrl, testerEmail(t), mailpitAuth)
+  new Mailbox(mailpitUrl, testerEmail(t), mailpitAuth, mailpitSmtpPort)
 
 // --- Dashboard: live events for the page, also written to live.jsonl for the replay.
 const live = new Live(runDir, startedAt.getTime())
@@ -137,8 +139,8 @@ const hookQueue: Hook[] = []
 const hookPollers: ((hook: Hook) => void)[] = []
 const hookResults = new Map<number, (r: { ok: boolean; error?: string }) => void>()
 let hookIds = 0
-/** Below Node fetch's 300 s header timeout on the tester side. */
-const HOOK_TIMEOUT_MS = 280_000
+/** run.setupTimeoutMinutes; the phase reply keeps the tester's fetch alive meanwhile. */
+const HOOK_TIMEOUT_MS = scenario.run.setupTimeoutMinutes * 60_000
 
 function runHook(
   tester: string,
@@ -149,7 +151,10 @@ function runHook(
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       hookResults.delete(hook.id)
-      resolve({ ok: false, error: `${kind} did not finish in time (is the CLI running?)` })
+      resolve({
+        ok: false,
+        error: `${kind} did not finish within ${scenario.run.setupTimeoutMinutes} min (run.setupTimeoutMinutes; is the CLI running?)`,
+      })
     }, HOOK_TIMEOUT_MS)
     hookResults.set(hook.id, (r) => {
       clearTimeout(timer)
@@ -176,6 +181,43 @@ function nextHook(): Promise<Hook | null> {
     hookPollers.push(poller)
   })
 }
+// --- Start: with run.startPaused, testers wait until someone clicks Start on the dashboard.
+let started = !scenario.run.startPaused
+const startWaiters: (() => void)[] = []
+function startRun(): void {
+  if (started) return
+  started = true
+  clearTimeout(pauseTimer)
+  live.push('started')
+  console.log('[orchestrator] run started')
+  for (const w of startWaiters.splice(0)) w()
+  armDeadline()
+}
+function waitForStart(): Promise<boolean> {
+  if (started) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      startWaiters.splice(startWaiters.indexOf(done), 1)
+      resolve(false)
+    }, LONG_POLL_MS)
+    const done = () => {
+      clearTimeout(timer)
+      resolve(true)
+    }
+    startWaiters.push(done)
+  })
+}
+const pauseTimer = started
+  ? undefined
+  : setTimeout(
+      () => finishRun(`nobody clicked Start within ${scenario.run.startTimeoutMinutes} min`),
+      scenario.run.startTimeoutMinutes * 60_000,
+    )
+if (!started) {
+  live.push('paused', { timeoutMinutes: scenario.run.startTimeoutMinutes })
+  console.log('[orchestrator] waiting for Start on the dashboard')
+}
+
 const phaseLog: { tester: string; phase: string; state: string; note?: string; at: string }[] = []
 
 /** JSON only (a cross-origin `text/plain` form post from a page is refused), 64 KB max. */
@@ -239,6 +281,7 @@ const server = createServer(async (req, res) => {
             if (!t) throw new HttpError(404, 'unknown tester')
             return mailboxOf(t).read(id)
           },
+          start: startRun,
           stop: () => {
             console.log('[orchestrator] stop requested from the dashboard')
             setTimeout(() => finishRun('stopped from the dashboard'), 200)
@@ -250,6 +293,8 @@ const server = createServer(async (req, res) => {
     const admin = caller === 'admin'
     const me = scenario.testers.find((t) => t.id === caller)
 
+    if (req.method === 'GET' && url.pathname === '/start')
+      return send(res, 200, { started: await waitForStart() })
     if (req.method === 'GET' && url.pathname === '/events') return send(res, 200, bus.events)
     if (req.method === 'POST' && url.pathname === '/wait') {
       const { wanted, timeoutMs } = await body(req)
@@ -325,7 +370,18 @@ const server = createServer(async (req, res) => {
         if (stop) console.log(`[orchestrator] ${stop} ($${totalSpent().toFixed(2)} spent)`)
         return send(res, 200, { ok: true, stop })
       }
-      if (action === 'phase') return send(res, 200, await phaseProgress(id, payload))
+      if (action === 'phase') {
+        // A setup can outlast Node fetch's 300 s header and body timeouts: send the headers
+        // now and a space every 20 s (JSON ignores leading whitespace) until the reply.
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.flushHeaders()
+        const keepAlive = setInterval(() => res.write(' '), 20_000)
+        const reply = await phaseProgress(id, payload)
+          .catch((error: unknown) => ({ ok: false, error: String(error) }))
+          .finally(() => clearInterval(keepAlive))
+        res.end(JSON.stringify(reply))
+        return
+      }
       send(res, 200, { ok: true })
       recordResult(id, payload as TesterResult)
       return
@@ -409,8 +465,11 @@ startAuthRelay(Number(process.env.RELAY_PORT ?? 4002), credential, (token) => {
   return budgetStop()
 })
 
-// Global deadline: the slowest tester's cap plus a margin to write its report.
-const maxMinutes = Math.max(
-  ...scenario.testers.map((t) => t.limits.maxMinutes ?? scenario.limits.maxMinutes),
-)
-setTimeout(() => finishRun('global deadline reached'), (maxMinutes + 5) * 60_000).unref()
+// Global deadline, from the start: the slowest tester's cap plus a margin to write its report.
+function armDeadline(): void {
+  const maxMinutes = Math.max(
+    ...scenario.testers.map((t) => t.limits.maxMinutes ?? scenario.limits.maxMinutes),
+  )
+  setTimeout(() => finishRun('global deadline reached'), (maxMinutes + 5) * 60_000).unref()
+}
+if (started) armDeadline()

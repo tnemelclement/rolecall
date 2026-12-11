@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { parseScenario, withoutSecrets } from '../src/scenario.ts'
+import { fakeSmtp } from './fake-smtp.ts'
 
 /** The real orchestrator process, against a fake Mailpit: auth, mail scoping, hooks, budget. */
 
@@ -67,6 +68,9 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
     res.end(JSON.stringify(mail))
   }).listen(0)
   t.after(() => mailpit.close())
+  const smtp = fakeSmtp()
+  smtp.server.listen(0)
+  t.after(() => smtp.server.close())
 
   const [port, relayPort] = [await freePort(), await freePort()]
   const tokens = { a: 'token-a', b: 'token-b' }
@@ -81,6 +85,7 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
       AIT_ADMIN_TOKEN: 'token-admin',
       AIT_MAILPIT_AUTH: 'ait:pw',
       MAILPIT_URL: `http://localhost:${(mailpit.address() as AddressInfo).port}`,
+      MAILPIT_SMTP_PORT: String((smtp.server.address() as AddressInfo).port),
       ANTHROPIC_API_KEY: 'real-key',
     },
     stdio: 'ignore',
@@ -182,6 +187,15 @@ test('the orchestrator authenticates every caller and keeps the run budget', asy
         text: 't',
       })
       assert.equal(sent.status, 403)
+      // To another tester: delivered over SMTP, as the tester's own address.
+      const ok = await call('/mail/send', 'token-a', {
+        to: 'b@testers.local',
+        subject: 'Hi',
+        text: 'Yo',
+      })
+      assert.equal(ok.status, 200)
+      assert.equal(smtp.received[0]?.commands[1], 'MAIL FROM:<a@testers.local>')
+      assert.equal(smtp.received[0]?.commands[2], 'RCPT TO:<b@testers.local>')
     },
   )
 

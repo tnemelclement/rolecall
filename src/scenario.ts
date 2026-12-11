@@ -95,6 +95,12 @@ export const scenarioSchema = z.object({
      * clipboard...), as on https. Chromium's --unsafely-treat-insecure-origin-as-secure.
      */
     secureOrigins: z.array(z.url().startsWith('http://')).default([]),
+    /**
+     * http origins of compose services the testers reach in https instead: `http://shop:3000`
+     * is served as `https://shop` (port 443) by a TLS proxy with a per-run CA that the testers'
+     * Chromium trusts. Put `https://shop` in allowedOrigins and startUrl. Secure cookies work.
+     */
+    serveHttps: z.array(z.url().startsWith('http://')).default([]),
     /** Third-party hosts the pages need (exact names, https only), or the preset `stripe`. */
     egressHosts: z.array(z.string().regex(/^(stripe|[a-z0-9-]+(\.[a-z0-9-]+)+)$/)).default([]),
   }),
@@ -105,8 +111,14 @@ export const scenarioSchema = z.object({
       maxBudgetUsd: z.number().positive().optional(),
       setup: z.array(step).default([]),
       teardown: z.array(step).default([]),
+      /** Start everything, then wait for a click on Start in the dashboard (or --wait-for-start). */
+      startPaused: z.boolean().default(false),
+      /** With startPaused: the run ends (nothing spent) if nobody clicks Start in time. */
+      startTimeoutMinutes: z.number().positive().default(30),
+      /** Time allowed for each phase's setup or teardown, all steps together. */
+      setupTimeoutMinutes: z.number().positive().default(5),
     })
-    .default({ setup: [], teardown: [] }),
+    .prefault({}),
   /** Expose a noVNC port per tester to watch the browsers live (relaxes network isolation). */
   live: z.boolean().default(false),
   testers: z.array(tester).min(1),
@@ -162,6 +174,12 @@ export function parseScenario(yamlText: string, env: NodeJS.ProcessEnv = process
   for (const o of scenario.target.secureOrigins)
     if (!scenario.target.allowedOrigins.includes(o))
       throw new Error(`secureOrigins: ${o} is not in allowedOrigins`)
+  const allowed = scenario.target.allowedOrigins.map((o) => new URL(o).origin)
+  for (const o of scenario.target.serveHttps) {
+    const https = httpsOrigin(o)
+    if (!allowed.includes(https))
+      throw new Error(`serveHttps: ${o} is served as ${https}, which must be in allowedOrigins`)
+  }
   const ids = new Set<string>()
   const emitted = new Set<string>()
   for (const t of scenario.testers) {
@@ -208,6 +226,9 @@ export function unreachablePhases(s: Scenario): string[] {
   }
   return s.testers.flatMap((t) => t.phases.map((p) => key(t, p)).filter((k) => !ok.has(k)))
 }
+
+/** `http://shop:3000` → `https://shop`: what the testers open for a serveHttps origin. */
+export const httpsOrigin = (httpOrigin: string) => `https://${new URL(httpOrigin).hostname}`
 
 export function loadScenario(file: string, env: NodeJS.ProcessEnv = process.env): ResolvedScenario {
   const path = resolve(file)
@@ -267,6 +288,8 @@ export type TesterConfig = {
   peers: Record<string, string>
   /** Events that must be emitted with a key: some phase waits for them with sameKeyAs. */
   keyedEvents: string[]
+  /** serveHttps host names: the browser sends them to the TLS proxy and trusts its CA. */
+  httpsHosts?: string[]
   /** Set when the browser needs the egress proxy (external origins or egressHosts). */
   proxy?: { server: string; bypass: string[] }
 }
@@ -293,6 +316,9 @@ export function testerConfig(s: Scenario, t: Tester, services: string[] = []): T
     peers: Object.fromEntries(
       s.testers.filter((x) => x.id !== t.id).map((x) => [x.id, testerEmail(x)]),
     ),
+    ...(s.target.serveHttps.length
+      ? { httpsHosts: s.target.serveHttps.map((o) => new URL(o).hostname) }
+      : {}),
     keyedEvents: [
       ...new Set(
         s.testers.flatMap((x) =>

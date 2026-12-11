@@ -16,6 +16,9 @@ const BASE_URL = process.env.BASE_URL ?? `http://localhost:${PORT}`
 const SMTP_HOST = process.env.SMTP_HOST ?? 'localhost'
 const SMTP_PORT = Number(process.env.SMTP_PORT ?? 1025)
 const MERCHANT_EMAIL = process.env.MERCHANT_EMAIL ?? 'merchant@testers.local'
+// Served in https (target.serveHttps): a __Host- cookie, Secure, as in production.
+const SESSION = BASE_URL.startsWith('https:') ? '__Host-session' : 'session'
+const SECURE = BASE_URL.startsWith('https:') ? '; Secure' : ''
 
 type Product = { id: string; name: string; price: number; blurb: string }
 type Status = 'new' | 'preparing' | 'shipped'
@@ -225,7 +228,7 @@ async function shop(req: IncomingMessage, res: ServerResponse, url: URL): Promis
 
 async function backOffice(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
   if (!url.pathname.startsWith('/admin')) return false
-  const loggedIn = sessions.has(cookie(req, 'session') ?? '')
+  const loggedIn = sessions.has(cookie(req, SESSION) ?? '')
 
   if (url.pathname === '/admin/login' && req.method === 'POST') {
     const email = String((await form(req)).get('email') ?? '')
@@ -272,11 +275,13 @@ async function backOffice(req: IncomingMessage, res: ServerResponse, url: URL): 
     loginCodes.delete(email)
     const session = randomBytes(16).toString('hex')
     sessions.add(session)
-    redirect(res, '/admin', { 'set-cookie': `session=${session}; HttpOnly; Path=/; SameSite=Lax` })
+    redirect(res, '/admin', {
+      'set-cookie': `${SESSION}=${session}; HttpOnly; Path=/; SameSite=Lax${SECURE}`,
+    })
     return true
   }
   if (url.pathname === '/admin/logout') {
-    sessions.delete(cookie(req, 'session') ?? '')
+    sessions.delete(cookie(req, SESSION) ?? '')
     redirect(res, '/admin')
     return true
   }

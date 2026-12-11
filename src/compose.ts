@@ -13,6 +13,8 @@ export const IMAGE = `ai-testers:${createHash('sha256')
   .digest('hex')
   .slice(0, 12)}`
 const MAILPIT_IMAGE = 'axllent/mailpit:v1.34.1'
+/** The serveHttps TLS proxy's service name (the testers' Chromium resolves those hosts to it). */
+export const TLS_PROXY = 'tls-proxy'
 
 type Service = Record<string, unknown>
 
@@ -100,11 +102,18 @@ export function buildCompose(
   } = {},
 ): Record<string, unknown> {
   const app = opts.app ?? (scenario.target.compose ? appServices(scenario.target.compose) : {})
-  for (const reserved of ['mailpit', 'orchestrator', 'egress'])
+  for (const reserved of ['mailpit', 'orchestrator', 'egress', TLS_PROXY])
     if (reserved in app) throw new Error(`The app compose file cannot define "${reserved}"`)
   for (const origin of externalOrigins(scenario, Object.keys(app)))
     if (!origin.startsWith('https://'))
       throw new Error(`${origin} is not a service of the app compose file, so it must be https`)
+  const httpsRoutes = Object.fromEntries(
+    scenario.target.serveHttps.map((o) => [new URL(o).hostname, new URL(o).origin]),
+  )
+  for (const host of Object.keys(httpsRoutes))
+    if (!(host in app))
+      throw new Error(`serveHttps: ${host} is not a service of the app compose file`)
+  const https = Object.keys(httpsRoutes).length > 0
   const allow = egressAllowlist(scenario, Object.keys(app))
   const credential = opts.credential ?? 'apiKey'
   const services: Record<string, Service> = {
@@ -164,6 +173,23 @@ export function buildCompose(
       cap_drop: ['ALL'],
       security_opt: ['no-new-privileges:true'],
     }
+  if (https)
+    services[TLS_PROXY] = {
+      image: IMAGE,
+      pull_policy: 'never',
+      command: ['node', 'src/tls-proxy.ts'],
+      environment: { TLS_ROUTES: JSON.stringify(httpsRoutes), TLS_DIR: '/tls' },
+      // Only ca.pem is written here; the CA key stays in the container's memory and /tmp.
+      volumes: [`${join(runDir, 'tls')}:/tls`],
+      networks: ['sandbox'],
+      ...(opts.user ? { user: opts.user } : {}),
+      cap_drop: ['ALL'],
+      security_opt: ['no-new-privileges:true'],
+      healthcheck: { test: ['CMD', 'test', '-s', '/tls/ca.pem'], interval: '1s', retries: 30 },
+      depends_on: Object.fromEntries(
+        Object.keys(httpsRoutes).map((name) => [name, { condition: 'service_started' }]),
+      ),
+    }
   for (const t of scenario.testers) {
     services[`tester-${t.id}`] = {
       image: IMAGE,
@@ -190,6 +216,7 @@ export function buildCompose(
         `${join(runDir, t.id)}:/run-out`,
         `${t.persona}:/persona:ro`,
         `${join(t.persona, 'memory')}:/persona/memory`,
+        ...(https ? [`${join(runDir, 'tls')}:/tls:ro`] : []),
       ],
       // shortcut: live mode joins the egress network to publish the noVNC port, so the browser
       // could reach the internet if --allowed-origins were bypassed; a noVNC relay would fix it.
@@ -204,6 +231,7 @@ export function buildCompose(
         orchestrator: { condition: 'service_healthy' },
         mailpit: { condition: 'service_started' },
         ...(allow.length ? { egress: { condition: 'service_started' } } : {}),
+        ...(https ? { [TLS_PROXY]: { condition: 'service_healthy' } } : {}),
         ...Object.fromEntries(
           Object.keys(app).map((name) => [name, { condition: 'service_started' }]),
         ),

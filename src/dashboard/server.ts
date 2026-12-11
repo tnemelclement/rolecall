@@ -13,6 +13,7 @@ import type { DashEvent, Live } from '../orchestrator/live.ts'
  *   GET  /dash/stream                     live events (SSE)            live only
  *   GET  /dash/frame/:tester              latest browser frame (JPEG)  live only
  *   GET  /dash/mail/:tester/:id           one email of a tester        live only
+ *   POST /dash/start                      start a paused run (Bearer)  live only
  *   POST /dash/stop                       stop the run (Bearer only)   live only
  *   GET  /dash/runs                       runs in runs/
  *   GET  /dash/runs/:run/events           a run's events, for the replay
@@ -27,6 +28,8 @@ export type DashboardContext = {
     runId: string
     live: Live
     readMail(tester: string, id: string): Promise<unknown>
+    /** Releases the testers of a run started with run.startPaused. */
+    start?(): void
     stop(): void
   }
 }
@@ -195,6 +198,10 @@ export async function handleDashboard(
   if (req.method === 'GET' && mail)
     return json(res, 200, await live.readMail(mail[1] ?? '', decodeURIComponent(mail[2] ?? '')))
   // Bearer only: a cross-site form cannot set the header, so it cannot stop the run.
+  if (req.method === 'POST' && path === '/dash/start' && header) {
+    live.start?.()
+    return json(res, 200, { ok: true })
+  }
   if (req.method === 'POST' && path === '/dash/stop' && header) {
     json(res, 200, { ok: true })
     live.stop()

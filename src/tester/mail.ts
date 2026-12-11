@@ -1,4 +1,6 @@
-/** Mailpit client (HTTP API) and helpers to pull links and one-time codes out of emails. */
+import { connect } from 'node:net'
+
+/** Mailpit client (HTTP API to read, SMTP to send) and helpers to pull links and codes out of emails. */
 
 export type MailSummary = {
   id: string
@@ -74,12 +76,14 @@ export async function waitForMail(
 export class Mailbox implements MailReader {
   private readonly baseUrl: string
   private readonly auth: string | undefined
+  private readonly smtp: { host: string; port: number }
   readonly address: string
 
-  /** @param auth Mailpit's "user:password" */
-  constructor(baseUrl: string, address: string, auth?: string) {
+  /** @param auth Mailpit's "user:password"; @param smtpPort Mailpit's SMTP, on the same host */
+  constructor(baseUrl: string, address: string, auth?: string, smtpPort = 1025) {
     this.baseUrl = baseUrl
     this.address = address
+    this.smtp = { host: new URL(baseUrl).hostname, port: smtpPort }
     this.auth = auth ? `Basic ${Buffer.from(auth).toString('base64')}` : undefined
   }
 
@@ -124,16 +128,75 @@ export class Mailbox implements MailReader {
     }
   }
 
+  /**
+   * Over SMTP, like the app under test: Mailpit's HTTP send API refuses every call once the UI
+   * has a password (it has its own auth), while its SMTP accepts anyone.
+   */
   async send(to: string, subject: string, text: string): Promise<void> {
-    await this.api('/send', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        From: { Email: this.address },
-        To: [{ Email: to }],
-        Subject: subject,
-        Text: text,
-      }),
-    })
+    await smtpSend(this.smtp, { from: this.address, to, subject, text })
   }
+}
+
+const b64 = (s: string) => Buffer.from(s, 'utf8').toString('base64')
+
+/** One plain-text message, base64 body (no dot-stuffing, any charset), UTF-8 subject. */
+export function smtpMessage(m: {
+  from: string
+  to: string
+  subject: string
+  text: string
+}): string {
+  const oneLine = (s: string) => s.replace(/[\r\n]+/g, ' ')
+  return [
+    `From: <${oneLine(m.from)}>`,
+    `To: <${oneLine(m.to)}>`,
+    `Subject: =?UTF-8?B?${b64(oneLine(m.subject))}?=`,
+    `Date: ${new Date().toUTCString()}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    ...(b64(m.text).match(/.{1,76}/g) ?? []),
+  ].join('\r\n')
+}
+
+/** Minimal SMTP client: no auth, no TLS (Mailpit on the sandbox network accepts both). */
+export function smtpSend(
+  server: { host: string; port: number },
+  m: { from: string; to: string; subject: string; text: string },
+  timeoutMs = 15_000,
+): Promise<void> {
+  const commands = [
+    'EHLO orchestrator',
+    `MAIL FROM:<${m.from}>`,
+    `RCPT TO:<${m.to}>`,
+    'DATA',
+    `${smtpMessage(m)}\r\n.`,
+    'QUIT',
+  ]
+  return new Promise((resolve, reject) => {
+    const socket = connect(server.port, server.host)
+    socket.setTimeout(timeoutMs, () => socket.destroy(new Error('SMTP timeout')))
+    socket.on('error', reject)
+    let buffer = ''
+    let step = 0
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8')
+      // A reply is complete on its last line: "250 ok" (continuation lines are "250-...").
+      for (let m = buffer.match(/^(\d{3}) .*\r?\n/m); m; m = buffer.match(/^(\d{3}) .*\r?\n/m)) {
+        buffer = buffer.slice((m.index ?? 0) + m[0].length)
+        const code = Number(m[1])
+        if (code >= 400) {
+          socket.destroy()
+          return reject(new Error(`SMTP: ${m[0].trim()}`))
+        }
+        const next = commands[step++]
+        if (next === undefined) {
+          socket.end()
+          return resolve()
+        }
+        socket.write(`${next}\r\n`)
+      }
+    })
+  })
 }

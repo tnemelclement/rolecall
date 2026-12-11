@@ -13,6 +13,7 @@ import { type CanUseTool, query, type SDKUserMessage } from '@anthropic-ai/claud
 import type { BusEvent, WantedEvent } from '../orchestrator/bus.ts'
 import { type PhaseResult, phaseVerdict, type TesterResult } from '../orchestrator/summary.ts'
 import { type Phase, type TesterConfig, testerEmail } from '../scenario.ts'
+import { browserArgs, trustRunCa } from './browser.ts'
 import { OrchestratorClient } from './bus-client.ts'
 import { exportTimeline, type TimelineEntry } from './export.ts'
 import { describeAction, type FeedEntry, feedText } from './feed.ts'
@@ -44,6 +45,8 @@ const playwrightConfig = '/tmp/ai-testers-playwright.json'
 const framesDir = '/tmp/ai-testers-frames'
 const screencast = process.env.AIT_SCREENCAST !== '0'
 
+// run.startPaused: everything is up, nothing runs (or spends) until Start is clicked.
+while (!(await orchestrator.call<{ started: boolean }>('/start')).started);
 const startedAt = Date.now()
 const elapsed = () => Date.now() - startedAt
 const timeline: TimelineEntry[] = []
@@ -226,17 +229,15 @@ async function main(): Promise<void> {
   // The notes are written by the agent: never commit them, wherever the persona folder lives.
   writeFileSync(join(memoryDir, '.gitignore'), '*\n')
 
+  // serveHttps: trust the run's CA (Chromium reads ~/.pki/nssdb on Linux).
+  if (c.httpsHosts?.length)
+    trustRunCa('/tls/ca.pem', join(process.env.HOME ?? '/tmp', '.pki/nssdb'))
   // Chromium flags have no Playwright MCP option of their own: they go in its config file.
-  if (c.secureOrigins.length)
+  const chromiumArgs = browserArgs(c)
+  if (chromiumArgs.length)
     writeFileSync(
       playwrightConfig,
-      JSON.stringify({
-        browser: {
-          launchOptions: {
-            args: [`--unsafely-treat-insecure-origin-as-secure=${c.secureOrigins.join(',')}`],
-          },
-        },
-      }),
+      JSON.stringify({ browser: { launchOptions: { args: chromiumArgs } } }),
     )
   const secrets = JSON.parse(process.env.TESTER_SECRETS || '{}') as Record<string, string>
   secretValues = Object.values(secrets)
@@ -273,7 +274,7 @@ async function main(): Promise<void> {
     `--output-dir=${playwrightDir}`,
     `--allowed-origins=${c.allowedOrigins.join(';')}`,
     '--viewport-size=1280x800',
-    ...(c.secureOrigins.length ? [`--config=${playwrightConfig}`] : []),
+    ...(chromiumArgs.length ? [`--config=${playwrightConfig}`] : []),
     // External origins and third-party hosts go through the egress proxy; app services do not.
     ...(c.proxy
       ? [`--proxy-server=${c.proxy.server}`, `--proxy-bypass=${c.proxy.bypass.join(',')}`]

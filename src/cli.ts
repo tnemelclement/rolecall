@@ -19,6 +19,8 @@ run options:
   --keep                  leave the containers running after the run (docker compose down to stop them)
   --dashboard-port <n>    serve the live dashboard on 127.0.0.1:<n> (default: a free port)
   --no-dashboard          do not stream the browsers to the dashboard
+  --wait-for-start        start everything, open the dashboard, wait for a click on Start
+                          (same as run.startPaused: true in the scenario)
 
 dashboard: open the history of past runs (runs/) without starting a run.`
 
@@ -37,7 +39,12 @@ function run(cmd: string, args: string[], stdio: 'inherit' | 'ignore' = 'ignore'
   })
 }
 
-type RunOptions = { keep: boolean; dashboard: boolean; dashboardPort?: number }
+type RunOptions = {
+  keep: boolean
+  dashboard: boolean
+  dashboardPort?: number
+  waitForStart?: boolean
+}
 
 /** "# Claire, 42, customer" → "Claire, 42, customer": the dashboard's tile title. */
 const personaTitle = (persona: string) =>
@@ -60,6 +67,7 @@ async function main(file: string, opts: RunOptions): Promise<number> {
     )
 
   const scenario = loadScenario(file)
+  if (opts.waitForStart) scenario.run.startPaused = true
   const app = scenario.target.compose ? appServices(scenario.target.compose) : {}
   const serviceNames = Object.keys(app)
   if (scenario.live)
@@ -77,6 +85,7 @@ async function main(file: string, opts: RunOptions): Promise<number> {
       Object.fromEntries(scenario.testers.map((t) => [t.id, personaTitle(t.persona) ?? t.id])),
     ),
   )
+  if (scenario.target.serveHttps.length) mkdirSync(join(runDir, 'tls'))
   for (const t of scenario.testers) {
     mkdirSync(join(runDir, t.id), { recursive: true })
     mkdirSync(join(t.persona, 'memory'), { recursive: true })
@@ -171,7 +180,18 @@ async function main(file: string, opts: RunOptions): Promise<number> {
     if (scenario.live)
       for (const t of scenario.testers)
         console.log(`  ${t.id} live: http://${port(`tester-${t.id}`, 6080)}/vnc.html`)
-    console.log(`  Dashboard: http://${port('orchestrator', 4000)}/?token=${adminToken}`)
+    const dashboardUrl = `http://${port('orchestrator', 4000)}/?token=${adminToken}`
+    console.log(`  Dashboard: ${dashboardUrl}`)
+    if (scenario.run.startPaused) {
+      console.log(
+        `  ⏸ Waiting for Start on the dashboard (${scenario.run.startTimeoutMinutes} min max, run.startTimeoutMinutes)`,
+      )
+      // The default browser, best effort: the URL is printed above anyway.
+      const opener = process.platform === 'darwin' ? 'open' : 'xdg-open'
+      spawn(opener, [dashboardUrl], { stdio: 'ignore', detached: true })
+        .on('error', () => {})
+        .unref()
+    }
 
     const logs = spawn('docker', compose('logs', '-f', '--no-log-prefix', 'orchestrator'), {
       stdio: 'inherit',
@@ -277,6 +297,7 @@ const parsed = (() => {
         keep: { type: 'boolean', default: false },
         dashboard: { type: 'boolean', default: true },
         'dashboard-port': { type: 'string' },
+        'wait-for-start': { type: 'boolean', default: false },
         port: { type: 'string' },
       },
       allowNegative: true,
@@ -307,6 +328,7 @@ const done =
           keep: parsed.values.keep === true,
           dashboard: parsed.values.dashboard !== false,
           dashboardPort: portOption(str(parsed.values['dashboard-port'])),
+          waitForStart: parsed.values['wait-for-start'] === true,
         })
       : usage(command ? 1 : 0)
 done.then(

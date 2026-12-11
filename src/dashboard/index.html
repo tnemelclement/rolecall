@@ -165,6 +165,7 @@ aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; grid-ro
   <div class="stat budget"><div class="k">Spend / run budget</div><div class="v" id="spend">$0.00</div>
     <div class="bar" id="budgetBar"><i></i></div></div>
   <button type="button" class="btn" id="historyBtn">History</button>
+  <button type="button" class="btn" id="startBtn" hidden>▶ Start</button>
   <button type="button" class="btn danger" id="stopBtn" hidden>Stop run</button>
 </header>
 <main id="main"></main>
@@ -274,6 +275,8 @@ function reduce(list) {
         for (const p of e.result?.phases || []) x.phases[p.id] = { ...x.phases[p.id], state: p.state, verdict: p.verdict }
         break
       }
+      case 'paused': s.paused = e; break
+      case 'started': s.paused = null; s.t0 = e.at; break
       case 'end': s.end = e; break
     }
   }
@@ -426,8 +429,9 @@ function render() {
   const pill = $('mode')
   if (mode === 'replay') { pill.className = 'pill replay'; pill.textContent = `replay · ${replayRun}` }
   else if (s.end) { pill.className = `pill ${failed ? 'failed' : 'done'}`; pill.textContent = failed ? 'finished · failed' : 'finished · passed' }
+  else if (s.paused) { pill.className = 'pill'; pill.textContent = 'waiting for Start' }
   else { pill.className = 'pill live'; pill.textContent = 'live' }
-  $('elapsed').textContent = clock((s.end ? s.end.at : s.now) - s.t0)
+  $('elapsed').textContent = s.paused ? '0:00' : clock((s.end ? s.end.at : s.now) - s.t0)
   $('turns').textContent = Object.values(s.testers).reduce((a, x) => a + x.turns, 0)
   const cap = s.run?.maxBudgetUsd
   $('spend').textContent = cap ? `${money(s.total)} / ${money(cap)}` : money(s.total)
@@ -435,8 +439,13 @@ function render() {
   $('budgetBar').className = `bar${ratio >= 1 ? ' over' : ratio >= 0.75 ? ' warn' : ''}`
   $('budgetBar').firstChild.style.width = `${Math.min(100, ratio * 100)}%`
   $('stopBtn').hidden = mode !== 'live' || Boolean(s.end)
+  $('startBtn').hidden = mode !== 'live' || Boolean(s.end) || !s.paused
 
-  if (s.end) {
+  if (s.paused && !s.end && mode === 'live') {
+    layout.banner.hidden = false
+    layout.banner.replaceChildren(h('b', {}, 'Paused: '), 'the app, Mailpit and the testers are up. Click Start when you are ready',
+      ` (the run ends with no spend after ${s.paused.timeoutMinutes} min without a click).`)
+  } else if (s.end) {
     layout.banner.hidden = false
     layout.banner.replaceChildren(h('b', {}, 'Run finished: '), s.end.reason || '',
       mode === 'live' ? '. The containers are stopped; reopen it later with  pnpm ai-testers dashboard' : '')
@@ -581,6 +590,7 @@ async function showHistory() {
   if (playing) { clearInterval(playing); playing = null }
   $('scrubber').hidden = true
   $('stopBtn').hidden = true
+  $('startBtn').hidden = true
   const res = await api('/dash/runs')
   const { live, runs } = res.ok ? await res.json() : { runs: [] }
   $('runName').textContent = 'History'
@@ -601,6 +611,12 @@ async function showHistory() {
 }
 
 $('historyBtn').addEventListener('click', () => { location.hash = 'history'; route() })
+$('startBtn').addEventListener('click', async () => {
+  const b = $('startBtn')
+  b.disabled = true; b.textContent = 'Starting…'
+  await api('/dash/start', { method: 'POST' }).catch(() => {})
+  b.disabled = false; b.textContent = '▶ Start'
+})
 $('stopBtn').addEventListener('click', async () => {
   const b = $('stopBtn')
   if (!b.classList.contains('armed')) {

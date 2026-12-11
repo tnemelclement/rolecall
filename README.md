@@ -55,8 +55,13 @@ flowchart LR
   `summary.md`. Every call carries a token: each tester has its own and can only speak for itself.
 - **Mailpit** catches every email the app sends. Each tester has its own address
   (`<id>@testers.local`) and tools to list, read and wait for mail, with links and one-time codes
-  already extracted. Testers can also email each other. Mailpit is password-protected: testers
-  read their own inbox through the orchestrator.
+  already extracted. Testers can also email each other: the orchestrator sends their mail over
+  SMTP. Mailpit's web UI and HTTP API are password-protected: testers read their own inbox
+  through the orchestrator. The app sends to `mailpit:1025` over SMTP, with no configuration (any
+  user and password, or none, no TLS). Mailpit's HTTP send API (`/api/v1/send`) is locked by the
+  password: an app under test should use SMTP.
+- **The TLS proxy** (only with `target.serveHttps`) serves http services of the app in https,
+  with a CA made for the run and trusted by the testers' Chromium.
 - **The egress proxy** (only when the scenario needs it) lets the browsers reach an external
   https site (a staging server) and third-party hosts such as Stripe, and nothing else.
 - **The persona folder** is mounted read-only into the container: `persona.md` (identity, role,
@@ -114,7 +119,9 @@ runs/2026-12-11T15-30-00/
 Run your own scenario with `pnpm ai-testers run path/to/scenario.yaml`. `--keep` leaves the
 containers running after the run (the CLI prints the `docker compose down` command to stop
 them); the orchestrator container then still holds your API key. Ctrl-C stops and removes the
-containers. The CLI exits with code 1 when a tester failed, a tester did not finish, or a phase
+containers. `--wait-for-start` (or `run.startPaused: true`) starts everything, opens the
+dashboard and waits for your click on **Start**: see [Starting on a click](#starting-on-a-click).
+The CLI exits with code 1 when a tester failed, a tester did not finish, or a phase
 missed one of its expected results.
 
 ## Watching a run
@@ -184,6 +191,22 @@ dependency, like the rest of the repository: the image copies `src/` and the pag
 A Vite front would add a toolchain and a build to keep in sync with the image for a single
 screen.
 
+### Starting on a click
+
+With `--wait-for-start` or `run.startPaused: true`, the CLI starts the app, Mailpit, the
+orchestrator, `run.setup` and the tester containers, opens the dashboard in your default
+browser and waits: the testers do nothing and spend nothing until you click **Start** in the
+dashboard's header. Use the pause to open the app, Mailpit or noVNC (`live: true`) before the
+agents move. Their `maxMinutes` and the run's deadline count from the click. Without a click within
+`run.startTimeoutMinutes` (default 30), the run ends with nothing spent.
+
+```yaml
+run:
+  startPaused: true # or: pnpm ai-testers run scenario.yaml --wait-for-start
+  startTimeoutMinutes: 30 # then the run ends, nothing spent
+  setupTimeoutMinutes: 5 # per phase setup or teardown (default 5)
+```
+
 ## Writing a scenario
 
 A scenario is a YAML file. Paths are relative to it. `${VAR}` is replaced by the environment
@@ -203,6 +226,7 @@ target:
     - http://shop:3000 # a compose service: reached directly
     # - https://staging.example.com  # not a service: external, https only, via the egress proxy
   secureOrigins: [] # http origins to treat as https (secure context), e.g. [http://shop:3000]
+  serveHttps: [] # http services served in https by a TLS proxy, e.g. [http://shop:3000] (see below)
   egressHosts: [] # third-party hosts the pages need, e.g. [stripe] (see below)
 
 limits: # per tester; each tester can override them
@@ -216,6 +240,9 @@ run: # the whole run (optional)
     - url: http://shop:3000/__test/reset
   teardown: # after the run, even a failed one
     - command: ./scripts/clean-test-db.sh
+  startPaused: false # true: wait for a click on Start in the dashboard
+  startTimeoutMinutes: 30 # with startPaused: the run ends if nobody clicks Start in time
+  setupTimeoutMinutes: 5 # time allowed for each phase setup or teardown
 
 live: false # true: noVNC per tester, to take control of a browser (see Limits); not needed to watch
 
@@ -233,7 +260,7 @@ testers:
         expect: # plain-language expected results: the phase passes when all are met
           - The shop shows an order number after checkout
         setup: # before this phase; a failure skips the phase
-          - command: pnpm --dir ../app db:seed-catalogue
+          - command: pnpm --dir ../app run db:seed-catalogue
       - id: follow-up
         waitFor: [{ event: order.shipped, sameKeyAs: order.placed }] # only my order
         mission: Follow the shipping email and check the order status.
@@ -306,19 +333,42 @@ should get _its_ event, not the latest one. Events carry a `key`, the id of what
   `teardown` runs when the phase ends. `run.teardown` runs once the orchestrator is done.
 - A failed `run.setup` stops the run before any tester starts. A failed phase `setup` skips the
   phase (and releases whoever waits for its events). Each phase's setup or teardown must finish
-  within 4 minutes.
+  within `run.setupTimeoutMinutes` (default 5), each step within its own `timeoutSeconds`.
 - Header values are masked in `scenario.json`; use `${VAR}` for tokens.
 
 Scenario files run commands on your machine: only run scenarios you trust.
 
-### Secure contexts on plain http
+### Secure contexts and https on plain http services
 
 A compose service is served over plain http under its service name (`http://shop:3000`), which
 the browser does not count as a secure context: `crypto.randomUUID`, service workers, the
-clipboard API and some cookies fail there, while they work on https and on `localhost`. List
-such origins in `target.secureOrigins` (each must also be in `allowedOrigins`): the browser
-treats them as secure (Chromium's `--unsafely-treat-insecure-origin-as-secure`). The other way
-is an https target: an external https site through the egress proxy (see below).
+clipboard API fail there, and cookies marked `Secure` (all `__Host-` and `__Secure-` cookies)
+are refused. Two settings, for two cases:
+
+- **`target.secureOrigins`**: the app only needs secure-context APIs (`crypto.randomUUID`,
+  service workers, clipboard) and sets no `Secure` cookie. The browser treats the listed http
+  origins as secure (Chromium's `--unsafely-treat-insecure-origin-as-secure`). Nothing else
+  starts. Each origin must also be in `allowedOrigins`. Chromium still refuses `Secure` cookies
+  on them, so a login that relies on such a cookie breaks.
+- **`target.serveHttps`**: the app sets `Secure` cookies, uses HSTS, builds https links, or
+  should simply run as in production. Each listed http service is served in https under its
+  name, port 443: `http://shop:3000` becomes `https://shop`, which goes in `allowedOrigins` and
+  `startUrl`. A small TLS proxy (`tls-proxy`) terminates TLS and forwards to the service in http
+  with `X-Forwarded-Proto: https`, WebSockets included; the app is unchanged. Its CA is made at
+  the start of each run, signs one certificate for the listed hosts, and only its certificate
+  leaves the proxy: the testers' Chromium trusts it, nothing else does. Setup and teardown steps
+  keep the http URL (`http://shop:3000/...`).
+
+```yaml
+target:
+  compose: ./compose.yaml
+  allowedOrigins: [https://shop, https://admin.shop.test]
+  serveHttps: [http://shop:3000, http://admin.shop.test:8080]
+```
+
+When in doubt, use `serveHttps`: it is the production setup. `secureOrigins` is lighter (no
+proxy, no certificate) and enough for an app without `Secure` cookies. An external https site
+needs neither: it goes through the egress proxy (see below).
 
 ### External sites and third-party hosts (Stripe)
 
@@ -357,6 +407,8 @@ unchanged.
 
 | Version | Change                                                                                       |
 | ------- | -------------------------------------------------------------------------------------------- |
+| 0.3     | `target.serveHttps` (TLS proxy with a per-run CA)                                            |
+| 0.3     | `run.startPaused`, `run.startTimeoutMinutes`, `run.setupTimeoutMinutes`                      |
 | 0.2     | `target.egressHosts`; external https origins in `allowedOrigins` (`target.compose` optional) |
 | 0.2     | `run: { maxBudgetUsd, setup, teardown }`                                                     |
 | 0.2     | per phase: `expect`, `setup`, `teardown`                                                     |
@@ -418,7 +470,7 @@ covered.
   persona (read-only except `memory/`), and receives only its own part of the scenario (without
   setup or teardown steps). Mailpit's web UI and API need a per-run password that only the
   orchestrator and you have; a tester reads its own address through the orchestrator, and can
-  only mail the other testers.
+  only mail the other testers (the orchestrator sends it over SMTP, from the tester's address).
 - **Credentials.** The agent never sees credential values: it types their names and Playwright
   MCP fills in the values, which are masked in everything the agent reads back. Values reach
   the container through an environment variable, not a file in `runs/`. The memory prompt
@@ -513,6 +565,15 @@ pnpm typecheck     # tsc, strict
 pnpm test          # node:test, no Docker needed
 ```
 
+Script names: `pnpm <name>` runs pnpm's own command when one has that name, whatever the
+`scripts` of `package.json` say in some forms: `pnpm --filter <pkg> clean` removes `node_modules`
+instead of running a `clean` script. Never name a script after a pnpm command (`clean`, `purge`,
+`install`, `update`, `remove`, `prune`, `deploy`, `setup`, `link`, `pack`, `publish`, `store`,
+`env`, `doctor`, `audit`…; the full list is in `test/scripts.test.ts`, and `pnpm help`). Use a
+prefix with a colon (`ait:images-rm`, `aitest:run`, `db:reset`), and call scripts with
+`pnpm run <name>` from other scripts, Makefiles and wrappers: `run` never falls back to a
+built-in. A test checks this repo's scripts and the commands in this README.
+
 Node 24 runs the TypeScript sources directly (type stripping), so there is no build step.
 Layout:
 
@@ -522,6 +583,7 @@ src/scenario.ts               scenario format (Zod) and loading
 src/compose.ts                generates the run's compose file
 src/steps.ts                  setup and teardown steps (run by the CLI)
 src/egress.ts                 egress proxy (https tunnels to listed hosts)
+src/tls-proxy.ts              TLS proxy for target.serveHttps (per-run CA)
 src/orchestrator/             event bus, HTTP API, API relay, summary, dashboard events
 src/dashboard/                the dashboard page and its routes
 src/tester/                   agent runner, prompts, tools, Mailpit client, exports
