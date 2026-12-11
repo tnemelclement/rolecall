@@ -1,2 +1,250 @@
 # ai-testers
-Testeurs IA en conteneurs : agents Claude Code avec persona, navigateur et boîte mail, coordonnés sur des scénarios multi-rôles
+
+AI testers for web apps. Each tester is a Docker container with a Claude agent, a real
+Chromium browser and a mailbox. It plays a persona (who they are, how they browse) and follows
+a mission. Several testers run side by side and coordinate: a customer places an order, the
+merchant sees it and processes it in the back-office, the customer gets the shipping email.
+
+At the end of a run you get, for each tester, a report written in the persona's voice (steps,
+bugs, UX frictions, quotes), screenshots, a Playwright trace, and a summary of the whole run.
+
+> Status: prototype. It works end to end on the demo shop. Expect rough edges.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph sandbox["sandbox network (internal: no internet)"]
+    direction LR
+    subgraph T1["tester-claire"]
+      A1["Claude agent<br/>(Agent SDK)"] --> B1["Playwright MCP<br/>Chromium"]
+    end
+    subgraph T2["tester-marc"]
+      A2["Claude agent"] --> B2["Playwright MCP<br/>Chromium"]
+    end
+    APP["app under test<br/>(e.g. demo shop)"]
+    MP["Mailpit<br/>one address per tester"]
+    O["orchestrator<br/>event bus + phases<br/>+ egress proxy"]
+    B1 --> APP
+    B2 --> APP
+    APP -- SMTP --> MP
+    A1 -- mail tools --> MP
+    A2 -- mail tools --> MP
+    A1 -- emit / wait --> O
+    A2 -- emit / wait --> O
+  end
+  O -- "CONNECT api.anthropic.com:443 only" --> API["Anthropic API"]
+  P["persona folder<br/>persona.md, memory/, docs/, photos/"] -.mounted.-> T1
+  O -.writes.-> R["runs/&lt;date&gt;/summary.md"]
+  T1 -.writes.-> R2["runs/&lt;date&gt;/claire/"]
+```
+
+- **Testers** run the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview)
+  (TypeScript) with two MCP servers: [Playwright MCP](https://github.com/microsoft/playwright-mcp)
+  for the browser, and an in-process `tester` server for the event bus, the mailbox and live
+  observations. A tester plays all its phases in a single agent session, so it remembers what
+  it did in the previous phase.
+- **The orchestrator** is a small HTTP server. Testers emit events (`order.placed`) and wait for
+  them; a phase with `waitFor` starts only once its events exist. If the tester that should emit
+  an event finishes its phase without emitting it, waiters are released at once with an error
+  instead of hanging. When every tester is done, it writes `summary.md`.
+- **Mailpit** catches every email the app sends. Each tester has its own address
+  (`<id>@testers.local`) and tools to list, read and wait for mail, with links and one-time codes
+  already extracted. Testers can also email each other.
+- **The persona folder** is mounted into the container: `persona.md` (identity, role,
+  character, browsing habits), `memory/` (written by the agent at the end of each run and read
+  at the start of the next one), `docs/` and `photos/` (files the tester can upload).
+
+### Why the Agent SDK and not `claude -p`
+
+Both run the same agent loop. The SDK wins here because the runner needs to:
+
+- feed phases one by one into a live session, waiting for the orchestrator in between
+  (streaming input), which `claude -p` can only approximate with `--resume` and re-reads;
+- register the bus and mailbox tools in-process (`createSdkMcpServer`), with no extra server;
+- enforce guardrails in code: a `canUseTool` callback (browser and tester tools only, file
+  writes only in `memory/`), turn and duration caps, `maxBudgetUsd`;
+- read the exact cost and turn count from the result messages for the reports.
+
+## Quick start
+
+Requirements: Docker, Node 24, pnpm 10, an Anthropic API key.
+
+```sh
+cp .env.example .env        # then set ANTHROPIC_API_KEY
+pnpm install
+pnpm test:demo              # or: make demo
+```
+
+The first run builds the tester image (Chromium included, about 2 minutes). The CLI prints the
+Mailpit URL so you can read the emails while the testers work, streams the orchestrator's log,
+then prints the summary. Results land in `runs/<date>/`:
+
+```
+runs/2026-12-11T15-30-00/
+  summary.md                 the whole run: testers, events, bugs, UX frictions
+  run.json                   the same, machine-readable
+  claire/
+    report.md                steps, bugs, UX frictions, persona quotes, observation log
+    screenshots/             screenshots the tester took
+    playwright/              Playwright output, including the trace (open with npx playwright show-trace)
+    transcript.jsonl         every agent message, timestamped
+    session-recorder/        the same run in the Session Recorder export format
+  marc/ ...
+```
+
+`--keep` leaves the containers running after the run (the CLI prints the `docker compose down`
+command to stop them).
+
+## Writing a scenario
+
+A scenario is a YAML file. Paths are relative to it. `${VAR}` is replaced by the environment
+variable, so credentials stay out of the file.
+
+```yaml
+name: demo-shop
+language: English # language of reports and quotes
+model: claude-sonnet-5-5
+
+target:
+  compose: ./compose.yaml # the app under test, as a compose file (optional)
+  allowedOrigins: # the only origins the browsers may load
+    - http://shop:3000
+  egressHosts: [] # extra hosts reachable through the proxy, e.g. js.stripe.com
+
+limits: # per tester; each tester can override them
+  maxTurns: 45 # agent turns for the whole run
+  maxMinutes: 15 # wall clock, waiting included
+  maxBudgetUsd: 2 # enforced by the Agent SDK
+
+live: false # true: watch each browser over noVNC (see Limits)
+
+testers:
+  - id: claire
+    persona: ./personas/claire
+    startUrl: http://shop:3000/
+    email: claire@testers.local # optional, this is the default
+    credentials: # optional, test accounts only
+      password: ${SHOP_TEST_PASSWORD}
+    phases:
+      - id: order
+        mission: Buy two mugs as a gift for your sister.
+        emits: [order.placed]
+      - id: follow-up
+        waitFor: [order.shipped]
+        mission: Follow the shipping email and check the order status.
+
+  - id: marc
+    persona: ./personas/marc
+    startUrl: http://shop:3000/admin
+    phases:
+      - id: process-order
+        waitFor: [order.placed]
+        mission: Process the new order, upload the invoice, mark it shipped.
+        emits: [order.shipped]
+```
+
+Rules checked when the scenario loads: tester ids are unique, every `waitFor` event is emitted
+by some phase, every persona folder has a `persona.md`.
+
+Missions say _what_ to achieve, not _how_: the point is to see how the persona finds their way.
+Emitted events carry data (an order number, an email) that the waiting tester receives in its
+phase prompt.
+
+The app compose file is a normal compose file. Its services join the run's sandbox network,
+so testers reach them by service name (`http://shop:3000`). Use a reset-able environment: a
+fresh container, a seeded database, Stripe in test mode.
+
+## Writing a persona
+
+A folder per persona:
+
+```
+personas/claire/
+  persona.md      who they are
+  memory/         written by the agent, persists between runs (git-ignored)
+  docs/           files they can upload (PDF, etc.)
+  photos/         images they can upload
+```
+
+`persona.md` is free Markdown, injected at the top of the agent's instructions. What makes a
+persona useful:
+
+- **Who and why**: job, age, context, what they want today.
+- **Character**: patient or rushed, careful or careless, confident with tech or not.
+- **How they browse**: device, habits (reads everything, skims, goes back, tries odd values).
+- **Voice**: how they talk, so the quotes in the report sound like them.
+- **Facts they need**: an address, a company name. Never real personal data.
+
+See `examples/demo-shop/personas/` for two complete personas.
+
+## Guardrails
+
+- **API key from the environment only.** `.env` is git-ignored; the compose file passes
+  `ANTHROPIC_API_KEY` through from your shell and never writes it to disk.
+  `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) works too.
+- **Network allowlist.** Testers sit on an internal Docker network with no route out: their
+  browsers can reach the app and Mailpit, nothing else. The agent reaches the Anthropic API
+  through the orchestrator's CONNECT proxy, which only opens `api.anthropic.com:443` (plus
+  `egressHosts`). Playwright MCP's `--allowed-origins` adds a second filter in the browser.
+- **Tool allowlist.** No shell, no web fetch, no web search. File reads are limited to the
+  persona and run folders, file writes to `memory/`. Testers only read their own mailbox and
+  only email other testers.
+- **Caps per tester**: turns, minutes and dollars. When a cap hits, the tester still gets a few
+  turns to write its report; the orchestrator has a global deadline on top.
+- **No real credentials.** Scenarios use test accounts, injected with `${VAR}`. Personas and
+  examples contain fictional people only.
+
+## Cost
+
+The cost is measured from the Agent SDK's result messages and written in each report and in
+`summary.md`. Most of it is input tokens: every browser step sends a page snapshot (and
+screenshots) back to the model, mostly served from the prompt cache.
+
+Measured on the demo scenario (2 testers, 3 phases, Claude Sonnet): see the
+[measured run](#measured-run) below. Rough rule: the cost follows the number of browser steps each tester takes.
+Set `maxBudgetUsd` to bound it.
+
+### Measured run
+
+_Filled in from a real run of `pnpm test:demo`._
+
+## Limits
+
+- **Not deterministic.** Two runs of the same scenario differ: the agent may take another
+  path, miss a bug it found last time, or report a non-bug. Read reports as a human tester's
+  notes, not as test results.
+- **Run it against a test environment you can reset**: testers create orders, accounts and
+  emails. Never point it at production.
+- **It does not replace end-to-end tests.** E2E tests check that known paths work, fast and
+  every time; AI testers explore and report how it feels. Use both.
+- **Live mode** (`live: true`) publishes a noVNC port per tester, which puts the tester on
+  the egress network: the browser filter still applies but the network one does not.
+- Events can only be awaited if a phase declares them in `emits`. A cycle of waits (A waits
+  for B, B waits for A) is not detected at load time; it ends at the time caps.
+- The Session Recorder export maps agent actions to the extension's event types; there is no
+  network log, console log or video.
+
+## Development
+
+```sh
+pnpm lint          # Biome
+pnpm typecheck     # tsc, strict
+pnpm test          # node:test, no Docker needed
+```
+
+Node 24 runs the TypeScript sources directly (type stripping), so there is no build step.
+Layout:
+
+```
+src/cli.ts                    ai-testers run <scenario.yaml>
+src/scenario.ts               scenario format (Zod) and loading
+src/compose.ts                generates the run's compose file
+src/orchestrator/             event bus, HTTP API, egress proxy, summary
+src/tester/                   agent runner, prompts, tools, Mailpit client, exports
+examples/demo-shop/           demo app, personas and scenario
+```
+
+## License
+
+[MIT](LICENSE)

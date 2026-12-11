@@ -1,0 +1,12 @@
+# The app under test. ai-testers merges these services into the run's compose project and
+# attaches them to the sandbox network, next to Mailpit and the testers.
+services:
+  shop:
+    build: .
+    environment:
+      BASE_URL: http://shop:3000
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      MERCHANT_EMAIL: marc@testers.local
+    ports:
+      - "3000"

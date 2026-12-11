@@ -1,0 +1,114 @@
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk'
+import { z } from 'zod'
+import type { Mailbox } from './mail.ts'
+
+export type Observation = { kind: 'bug' | 'ux' | 'feeling'; text: string; at: number }
+
+type ToolContext = {
+  testerId: string
+  orchestratorUrl: string
+  mailbox: Mailbox
+  /** Addresses of the other testers: the only recipients send_email accepts. */
+  peers: Record<string, string>
+  observations: Observation[]
+  startedAt: number
+}
+
+const text = (value: unknown) => ({
+  content: [
+    {
+      type: 'text' as const,
+      text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+    },
+  ],
+})
+
+async function post(url: string, payload: unknown): Promise<unknown> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+/** The tester's own tools: event bus, mailbox, peer mail and live observations. */
+export function testerTools(ctx: ToolContext) {
+  const { orchestratorUrl, mailbox } = ctx
+  return createSdkMcpServer({
+    name: 'tester',
+    version: '0.1.0',
+    tools: [
+      tool(
+        'emit_event',
+        'Tell the other testers that something happened (e.g. "order.placed"), with useful data such as an order number.',
+        { name: z.string(), data: z.record(z.string(), z.unknown()).optional() },
+        async ({ name, data }) =>
+          text(await post(`${orchestratorUrl}/events`, { name, from: ctx.testerId, data })),
+      ),
+      tool(
+        'wait_for_event',
+        'Wait until another tester emits an event. Returns the event data, or why it will not come.',
+        { name: z.string(), timeoutSeconds: z.number().int().min(1).max(1800).default(300) },
+        async ({ name, timeoutSeconds }) =>
+          text(
+            await post(`${orchestratorUrl}/wait`, {
+              names: [name],
+              timeoutMs: timeoutSeconds * 1000,
+            }),
+          ),
+      ),
+      tool('list_events', 'List every event emitted so far in this run.', {}, async () =>
+        text(await (await fetch(`${orchestratorUrl}/events`)).json()),
+      ),
+      tool(
+        'check_inbox',
+        `List the latest emails received at your address (${mailbox.address}).`,
+        { limit: z.number().int().min(1).max(50).default(10) },
+        async ({ limit }) => text(await mailbox.list(limit)),
+      ),
+      tool(
+        'read_email',
+        'Read one email of your inbox: full text, the links it contains and any one-time code (OTP).',
+        { id: z.string() },
+        async ({ id }) => text(await mailbox.read(id)),
+      ),
+      tool(
+        'wait_for_email',
+        'Wait for an email whose subject contains some text (case-insensitive), then read it.',
+        {
+          subjectContains: z.string(),
+          timeoutSeconds: z.number().int().min(1).max(600).default(120),
+          sinceMinutesAgo: z.number().min(0).max(240).default(10),
+        },
+        async ({ subjectContains, timeoutSeconds, sinceMinutesAgo }) => {
+          const since = new Date(Date.now() - sinceMinutesAgo * 60_000)
+          const mail = await mailbox.waitFor(subjectContains, timeoutSeconds * 1000, since)
+          return text(mail ?? `No email matching "${subjectContains}" after ${timeoutSeconds}s`)
+        },
+      ),
+      tool(
+        'send_email',
+        `Send a real email to another tester. Known testers: ${JSON.stringify(ctx.peers)}.`,
+        { to: z.string(), subject: z.string(), body: z.string() },
+        async ({ to, subject, body }) => {
+          const address = ctx.peers[to] ?? to
+          if (!Object.values(ctx.peers).includes(address))
+            return text(`Refused: ${to} is not a tester of this run`)
+          await mailbox.send(address, subject, body)
+          return text(`Sent to ${address}`)
+        },
+      ),
+      tool(
+        'record_observation',
+        'Write down a bug, a UX friction or your feeling as the persona, right when you notice it. Quote yourself in the first person for feelings.',
+        { kind: z.enum(['bug', 'ux', 'feeling']), text: z.string() },
+        async ({ kind, text: note }) => {
+          ctx.observations.push({ kind, text: note, at: Date.now() - ctx.startedAt })
+          return text('Noted')
+        },
+      ),
+    ],
+  })
+}
